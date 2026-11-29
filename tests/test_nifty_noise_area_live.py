@@ -1,4 +1,5 @@
 from datetime import datetime
+from decimal import Decimal
 from unittest.mock import Mock
 
 import pytest
@@ -8,7 +9,8 @@ try:
 except ImportError:
     pytest.skip("Live runner tests require the production SQLAlchemy 2 runtime", allow_module_level=True)
 
-from nifty_noise_area_live import EntryRejectedBeforeSubmission, confirmed_order, startup_allowed
+from nifty_noise_area_live import (EntryRejectedBeforeSubmission, confirmed_order,
+                                   sl_limit_retry_price, startup_allowed)
 from strategies.nifty_opening_range import IST
 from trading.reference_live_execution import UncertainOrder
 
@@ -16,6 +18,16 @@ from trading.reference_live_execution import UncertainOrder
 def test_live_start_requires_early_session_window():
     assert startup_allowed(datetime(2026, 11, 10, 9, 20, tzinfo=IST))
     assert not startup_allowed(datetime(2026, 11, 10, 9, 40, tzinfo=IST))
+
+
+def test_sl_limit_retry_uses_one_percent_above_broker_minimum_on_tick():
+    message = "Consider increasing the limit price above Rs. 92.30."
+    assert sl_limit_retry_price(message, Decimal("115.40"), Decimal("0.05")) == Decimal("93.25")
+
+
+def test_sl_limit_retry_rejects_unknown_or_invalid_broker_minimum():
+    assert sl_limit_retry_price("connection timed out", Decimal("115.40"), Decimal("0.05")) is None
+    assert sl_limit_retry_price("increasing the limit price above Rs. 115.40", Decimal("115.40"), Decimal("0.05")) is None
 
 
 def test_confirmed_order_submits_once_and_requires_full_fill():

@@ -1,10 +1,11 @@
 """Read-only broker summaries; missing broker data is never treated as zero."""
 from html import escape
 import httpx
+import math
 from sqlalchemy import text
 
 
-def groww_snapshot(db, user_id):
+def groww_snapshot(db, user_id, kite=None):
     from trading.exchange_link import ExchangeLinkRepo
     link = ExchangeLinkRepo.get_for_user(db, user_id, provider="groww")
     if not link or not link.is_session_valid:
@@ -22,25 +23,44 @@ def groww_snapshot(db, user_id):
         positions = body.get("payload", {}).get("positions")
         if not isinstance(positions, list):
             return None
-        rows.extend(positions)
+        rows.extend({**row, 'segment': segment} for row in positions)
+    from market.kite_ltp import live_prices
+    open_rows = [r for r in rows if float(r.get('quantity') or r.get('net_quantity') or 0)]
+    try:
+        prices = live_prices(kite, open_rows) if kite and open_rows else {}
+    except Exception:
+        prices = {}
     realised = unrealised = 0.0
+    complete = True
     for row in rows:
         realized = next((row[k] for k in ("realised_pnl", "realized_pnl", "realized") if row.get(k) is not None), None)
         if realized is None:
+            return None
+        if not math.isfinite(float(realized)):
             return None
         realised += float(realized)
         if float(row.get("quantity") or row.get("net_quantity") or 0):
             unrealized = next((row[k] for k in ("unrealised_pnl", "unrealized_pnl") if row.get(k) is not None), None)
             if unrealized is None:
-                return None
+                key = (str(row.get('exchange') or 'NSE').upper(), row['segment'],
+                       str(row.get('trading_symbol') or row.get('symbol') or ''))
+                price = prices.get(key)
+                basis = float(row.get('net_price') or 0)
+                if price is None or not math.isfinite(price) or basis <= 0 or not math.isfinite(basis):
+                    complete = False
+                    continue
+                unrealized = (price - basis) * float(row.get('quantity') or row.get('net_quantity'))
+            if not math.isfinite(float(unrealized)):
+                complete = False
+                continue
             unrealised += float(unrealized)
-    return {"realised_pnl": realised, "unrealised_pnl": unrealised,
-            "current_pnl": realised + unrealised}
+    return {"realised_pnl": realised, "unrealised_pnl": unrealised if complete else None,
+            "current_pnl": realised + unrealised if complete else None}
 
 
-def portfolio_summary(db, user_id, funds, now, checkpoint):
+def portfolio_summary(db, user_id, funds, now, checkpoint, kite=None):
     try:
-        groww = groww_snapshot(db, user_id)
+        groww = groww_snapshot(db, user_id, kite=kite)
     except Exception:
         groww = None
     lines = [f"📊 <b>Portfolio summary — {escape(checkpoint)} IST</b>",
@@ -51,6 +71,9 @@ def portfolio_summary(db, user_id, funds, now, checkpoint):
     if groww is None:
         lines += ["<b>Groww</b>: live P&amp;L unavailable or incomplete",
                   "<b>Combined live P&amp;L</b>: unavailable (Groww incomplete)"]
+    elif groww['current_pnl'] is None:
+        lines += [f"<b>Groww</b>: realised ₹{groww['realised_pnl']:,.2f}",
+                  'Open-position valuation unavailable; combined live P&amp;L unavailable.']
     else:
         lines += [f"<b>Groww</b>: ₹{groww['current_pnl']:,.2f} session P&amp;L",
                   f"Realised ₹{groww['realised_pnl']:,.2f} | Unrealised ₹{groww['unrealised_pnl']:,.2f}",

@@ -146,8 +146,12 @@ def stop_limit_prices(entry_premium: Decimal, risk_rupees: Decimal, quantity: in
         raise RiskBlocked("Invalid option stop inputs")
     trigger = ((entry_premium - risk_rupees / quantity) / tick_size).to_integral_value(
         rounding=ROUND_CEILING) * tick_size
+    # A SELL SL limit cannot be farther below its trigger than the configured
+    # market-protection buffer.  Rounding down widens that gap by up to one
+    # tick (notably at the exchange's 20% maximum), which Zerodha rejects.
+    # Round upward so the actual protection gap never exceeds the cap.
     limit = ((trigger * (Decimal(1) - buffer_pct / Decimal(100))) / tick_size).to_integral_value(
-        rounding=ROUND_DOWN) * tick_size
+        rounding=ROUND_CEILING) * tick_size
     if trigger <= tick_size or limit <= 0 or limit >= trigger:
         raise RiskBlocked("Risk limit is too large for a valid protective option stop")
     return trigger, limit

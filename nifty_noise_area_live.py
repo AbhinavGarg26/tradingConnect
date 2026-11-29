@@ -5,10 +5,11 @@ guardian heartbeat. Unknown broker outcomes are never retried automatically.
 """
 import argparse
 import logging
+import re
 import time as sleeping
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING
 
 from sqlalchemy import select, text
 
@@ -23,10 +24,25 @@ from trading.reference_live_execution import fresh_price, contract_quantity, ass
 
 log = logging.getLogger(__name__)
 TAG = "NIFTYNOISEV1"
+_SL_MINIMUM_LIMIT = re.compile(r"increasing the limit price above Rs\.\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 
 
 class EntryRejectedBeforeSubmission(RuntimeError):
     """The broker explicitly rejected a BUY before returning an order id."""
+
+
+def sl_limit_retry_price(message, trigger, tick_size):
+    """Return a one-percent-above-exchange-minimum SELL SL limit, if safe."""
+    match = _SL_MINIMUM_LIMIT.search(str(message))
+    if not match:
+        return None
+    minimum = Decimal(match.group(1))
+    tick = Decimal(str(tick_size))
+    if minimum <= 0 or tick <= 0:
+        return None
+    price = ((minimum * Decimal("1.01")) / tick).to_integral_value(
+        rounding=ROUND_CEILING) * tick
+    return price if price < Decimal(str(trigger)) else None
 
 
 def startup_allowed(now):
@@ -253,11 +269,22 @@ class Executor:
             try:
                 trigger, limit = stop_limit_prices(premium, limits.risk_per_trade, quantity,
                                                     Decimal(str(contract["tick_size"])), limits.stop_limit_buffer_pct)
-                protection = self.kite.place_order(variety=self.kite.VARIETY_REGULAR, exchange="NFO",
-                    tradingsymbol=contract["tradingsymbol"], transaction_type=self.kite.TRANSACTION_TYPE_SELL,
-                    quantity=quantity, product=self.kite.PRODUCT_MIS, order_type=self.kite.ORDER_TYPE_SL,
-                    trigger_price=float(trigger), price=float(limit), validity=self.kite.VALIDITY_DAY,
-                    tag="NIFTYNOISESL")
+                def submit_stop(price):
+                    return self.kite.place_order(variety=self.kite.VARIETY_REGULAR, exchange="NFO",
+                        tradingsymbol=contract["tradingsymbol"], transaction_type=self.kite.TRANSACTION_TYPE_SELL,
+                        quantity=quantity, product=self.kite.PRODUCT_MIS, order_type=self.kite.ORDER_TYPE_SL,
+                        trigger_price=float(trigger), price=float(price), validity=self.kite.VALIDITY_DAY,
+                        tag="NIFTYNOISESL")
+                try:
+                    protection = submit_stop(limit)
+                except Exception as exc:
+                    retry_limit = sl_limit_retry_price(exc, trigger, contract["tick_size"])
+                    if retry_limit is None:
+                        raise
+                    log.warning("Broker rejected protective SL limit %s; retrying at exchange minimum +1%%: %s",
+                                limit, retry_limit)
+                    limit = retry_limit
+                    protection = submit_stop(limit)
                 status = self.kite.order_history(protection)[-1]["status"]
                 if status not in {"TRIGGER PENDING", "OPEN"}:
                     raise RuntimeError(f"Protection order reached {status}")

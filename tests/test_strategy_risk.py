@@ -16,8 +16,16 @@ from trading.strategy_risk import RiskBlocked, stop_limit_prices
 def test_stop_limit_uses_option_premium_and_exchange_tick():
     trigger, limit = stop_limit_prices(Decimal("100"), Decimal("1000"), 65, Decimal("0.05"))
     assert trigger == Decimal("84.65")
-    assert limit == Decimal("82.10")
+    assert limit == Decimal("82.15")
     assert (Decimal("100") - trigger) * 65 <= Decimal("1000")
+
+
+def test_stop_limit_never_exceeds_exchange_buffer_after_tick_rounding():
+    trigger, limit = stop_limit_prices(
+        Decimal("176.90"), Decimal("4000"), 65, Decimal("0.05"), Decimal("20"))
+    assert trigger == Decimal("115.40")
+    assert limit == Decimal("92.35")
+    assert trigger - limit <= trigger * Decimal("0.20")
 
 
 def test_unprotectable_option_is_blocked_before_order():

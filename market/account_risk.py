@@ -193,13 +193,21 @@ class AccountRiskMonitor:
                 if not self._market_session_active(db, now):
                     return
                 funds = account_funds_snapshot(kite.margins("equity"))
+                from trading.alerts import Alerter
+                from market.desk_loss_alerts import evaluate_desk_loss
+                state = self._load_state(db, now)
+                evaluate_desk_loss(db, self.user_id, kite, funds, state, now,
+                                   Alerter.from_db(db, self.user_id))
                 if funds["total_funds"] <= 0:
                     self.logger.warning("Account risk check skipped: total funds are unavailable")
+                    upsert_live_metric(db, entity_type='ACCOUNT', entity_key=str(self.user_id),
+                        metric_type='RISK', metric_key='daily', payload=state,
+                        event_time=now, is_complete=False)
+                    db.flush()
                     return
                 rows = self._today_trades(db, now)
                 stats = calculate_trade_stats(rows)
-                state = self._load_state(db, now)
-                self._evaluate_and_alert(db, funds, stats, rows, state, now)
+                self._evaluate_and_alert(db, funds, stats, rows, state, now, kite=kite)
         except Exception as exc:
             self.logger.exception("Account risk monitoring failed: %s", exc)
 
@@ -246,7 +254,7 @@ class AccountRiskMonitor:
         """), {"holiday_date": now.date()}).scalar()
         return holiday is None
 
-    def _evaluate_and_alert(self, db, funds, stats, rows, state, now) -> None:
+    def _evaluate_and_alert(self, db, funds, stats, rows, state, now, kite=None) -> None:
         # Import after market_breath has loaded .env; trading package model setup
         # requires DB_ENCRYPTION_KEY during import.
         from trading.alerts import Alerter
@@ -298,7 +306,7 @@ class AccountRiskMonitor:
         checkpoint = due_summary_checkpoint(now, sent_checkpoints)
         if checkpoint:
             from market.portfolio_summary import portfolio_summary
-            message = portfolio_summary(db, self.user_id, funds, now, checkpoint)
+            message = portfolio_summary(db, self.user_id, funds, now, checkpoint, kite=kite)
             # Synchronous delivery lets a rejected request leave this checkpoint
             # eligible for the next monitor cycle.
             if alerter.send(message):
