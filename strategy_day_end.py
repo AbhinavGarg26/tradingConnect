@@ -807,6 +807,7 @@ def main():
         return
     today = datetime.now(IST).date()
     equity_only = args.only in EQUITY_REPLAY_KEYS
+    kite = None
     if equity_only:
         user_id = args.user_id
         with get_db() as db:
@@ -833,6 +834,11 @@ def main():
     for key in active:
         if key == "nifty_noise_area":
             from trading.noise_area_reconciliation import reconcile_noise_area
+            # Equity-only jobs normally use database data only.  An unresolved
+            # live Noise Area trade is an exception: reconciliation must query
+            # the broker, so acquire its authenticated client lazily here.
+            if kite is None:
+                kite, user_id = fetch_user_token(log, user_id=args.user_id)
             count = 0 if args.dry_run else reconcile_noise_area(get_db, kite, user_id, sessions)
             total += count
             log.info("%s: broker-confirmed trades reconciled=%d", key, count)

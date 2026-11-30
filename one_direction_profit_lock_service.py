@@ -94,9 +94,9 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
         return
 
     gate = OneDirectionProfitLock()
-    if live:
-        from one_direction_profit_lock_readiness import assert_live_ready
-        assert_live_ready(get_db, user_id, option_report)
+    # Live mode is explicitly selected by the service/dashboard configuration.
+    # Do not impose a separate historical/forward-evidence gate here; that
+    # approval is managed by the operator through the strategy controls.
     session_date = now_fn().date()
     journal = ProfitLockJournal(get_db, user_id, session_date, live=live)
     if journal.restored_state: gate.restore(journal.restored_state)

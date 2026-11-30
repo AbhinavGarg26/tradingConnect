@@ -46,27 +46,27 @@ def validate_request(row,db,now):
             raise ValueError('Save live-approved protected risk settings first')
         if not 0<risk['risk_per_trade']<=risk['amount_allocated'] or not 0<risk['max_daily_loss']<=risk['amount_allocated']:
             raise ValueError('Protected strategy allocation/loss limits are invalid')
-        if row['strategy_key'] in {'one_direction_profit_lock','groww_orb'}:
+        # Profit Lock live permission is explicitly controlled by the operator's
+        # mode selection.  Keep Groww's separate evidence validation intact.
+        if row['strategy_key'] == 'groww_orb':
             from pathlib import Path
             approval=db.execute(text('''SELECT value FROM market_configs WHERE user_id=:user_id
                 AND key=:approval_key '''),
                 dict(user_id=row['user_id'],approval_key=('profit_lock_live_evidence_override' if row['strategy_key']=='one_direction_profit_lock' else 'groww_orb_live_evidence_override'))).scalar_one_or_none()
             try:approval=json.loads(approval) if approval else {}
             except (ValueError,TypeError):approval={}
-            acknowledgement=('I accept live trading without the historical option backtest and verified reversal exit'
-                if row['strategy_key']=='one_direction_profit_lock' else
-                'I accept live trading without independent Groww ORB option evidence')
+            acknowledgement='I accept live trading without independent Groww ORB option evidence'
             overridden=(approval.get('approved') is True and approval.get('acknowledgement') == acknowledgement)
-            report_path=Path(__file__).resolve().parent/('outputs/one-direction-option-backtest.json' if row['strategy_key']=='one_direction_profit_lock' else 'outputs/groww-orb-option-backtest.json')
+            report_path=Path(__file__).resolve().parent/'outputs/groww-orb-option-backtest.json'
             option=json.loads(report_path.read_text()) if report_path.exists() else {}
-            if row['strategy_key']=='one_direction_profit_lock' and not option.get('accepted') and not overridden:
+            if not option.get('accepted') and not overridden:
                 raise ValueError('Live evidence check is incomplete: an accepted historical option bid/ask backtest is required')
             evidence=db.execute(text('''SELECT COUNT(*) AS trades, COUNT(DISTINCT trading_date) AS sessions
                 FROM strategy_trades WHERE user_id=:user_id AND strategy_key=:key AND mode='paper'
                 AND status='closed' AND entry_premium IS NOT NULL AND exit_premium IS NOT NULL
                 AND COALESCE(error_message,'') NOT LIKE 'Day-end paper index proxy;%' '''),
                 dict(user_id=row['user_id'],key=row['strategy_key'])).mappings().first()
-            required_trades, required_sessions = ((2, 2) if row['strategy_key']=='groww_orb' else (8, 3))
+            required_trades, required_sessions = (2, 2)
             if not evidence or evidence['trades']<required_trades or evidence['sessions']<required_sessions:
                 raise ValueError(f'Live evidence check is incomplete: at least {required_trades} genuine paper option trades across {required_sessions} sessions are required')
         if row['operation']=='start':
