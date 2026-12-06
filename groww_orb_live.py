@@ -22,6 +22,10 @@ from trading.strategy_records import StrategyRun, StrategyTrade, StrategyEvent
 IST = ZoneInfo("Asia/Kolkata")
 KEY, VERSION, TAG = "groww_orb", "v1-intraday-protected", "GROWWORB"
 FINAL = {"COMPLETE", "REJECTED", "CANCELLED"}
+# Zerodha accepts MIS exits only through 15:26 IST.  The timestamp of a
+# completed 1-minute candle is its opening minute, so 15:23 is handled around
+# 15:24 and leaves two minutes to cancel the protective stop and fill the exit.
+MIS_EXIT_START = clock_time(15, 23)
 log = logging.getLogger(__name__)
 
 
@@ -151,10 +155,13 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                 if position and ((position["side"]=="CE" and spot<position["stop"]) or (position["side"]=="PE" and spot>position["stop"])):
                     close_position(kite,journal,position,spot,"range_stop",live=live)
                     position=None; continue
-                if position and bar["date"].time()==clock_time(15,29):
+                if position and bar["date"].time() >= MIS_EXIT_START:
                     close_position(kite,journal,position,spot,"session_end",live=live)
                     position=None; continue
-                if position or not signals: continue
+                # Do not open a new MIS position once its time-safe exit window
+                # has begun; the old 15:29 exit attempted after the broker's
+                # 15:26 MIS cut-off and could leave a journal row unresolved.
+                if position or not signals or bar["date"].time() >= MIS_EXIT_START: continue
                 signal=signals[0]; contract=current_atm_option(instruments,today,signal["side"],spot); quantity=int(contract["lot_size"])
                 if live:
                     from trading.strategy_risk import check_new_entry
