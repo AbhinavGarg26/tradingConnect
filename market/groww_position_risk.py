@@ -14,7 +14,7 @@ from market.position_stops import (
     position_pnl_pct,
 )
 from market.groww_entry_price import execution_entry_price
-from market.recovery_gtt_executor import GrowwRecoveryGttExecutor
+from market.recovery_gtt_executor import GrowwRecoveryGttExecutor, GrowwRateLimited
 from market.kite_ltp import live_prices
 from market.overnight_protection import carried_entry_price, overnight_protection_active
 
@@ -157,7 +157,7 @@ class GrowwMarketExitExecutor(GrowwRecoveryGttExecutor):
 class GrowwPositionRiskMonitor:
     """Poll Groww positions and enforce the configured hard-loss exit."""
 
-    def __init__(self, logger, user_id: int, kite, interval_seconds: float = 1.0):
+    def __init__(self, logger, user_id: int, kite, interval_seconds: float = 5.0):
         self.logger = logger
         self.user_id = user_id
         self.kite = kite
@@ -282,5 +282,10 @@ class GrowwPositionRiskMonitor:
                     )
                     self._executor.exit_position(position, reason)
             self._executor.remove_missing(active_keys)
+        except GrowwRateLimited as exc:
+            # The shared client suppresses every request during this window.
+            # This low-severity message avoids the prior one-error-per-second
+            # flood while preserving the fact that protection is deferred.
+            self.logger.info("Groww position-risk check deferred: %s", exc)
         except Exception as exc:
             self.logger.exception("Groww position-risk check failed: %s", exc)

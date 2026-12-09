@@ -47,6 +47,11 @@ class GrowwAdapterTests(unittest.TestCase):
         with self.assertRaises(KeyError):
             self.adapter.positions()
 
+    def test_unsupported_exchange_is_skipped_without_aborting_all_reversal_checks(self):
+        self.row.update(exchange='BSE')
+        self.assertEqual(self.adapter.positions()['net'], [])
+        self.assertEqual(self.adapter.positions()['net'], [])
+
     def test_groww_funds_and_margin_do_not_use_kite_account(self):
         self.adapter.client._get.side_effect = None
         self.adapter.client._get.return_value = {'fno_margin_details': {'option_buy_balance_available': 12345}}

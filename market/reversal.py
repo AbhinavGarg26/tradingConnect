@@ -5,12 +5,14 @@ from datetime import datetime, timedelta
 from decimal import Decimal, ROUND_CEILING
 import json
 import math
+import time
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from market.position_stops import hard_loss_reason, position_pnl_pct
 from market.entry_price_tracker import CurrentEntryPriceTracker
 from market.market_exit import MarketExitExecutor
+from market.recovery_gtt_executor import GrowwRateLimited
 
 IST = ZoneInfo('Asia/Kolkata')
 DEFAULTS = {
@@ -57,6 +59,7 @@ class ReversalWorker:
         self.exits = exit_executor or MarketExitExecutor(kite, logger)
         self.instruments = None
         self.instrument_day = None
+        self._last_groww_cycle = 0.0
 
     def run(self, stop_event):
         from trading.database import engine, get_db
@@ -99,8 +102,16 @@ class ReversalWorker:
                                 if datetime.now(IST).second % 4 >= 2:
                                     workers.reverse()
                                 for worker in workers:
+                                    if worker.broker_id == 'groww' and time.monotonic() - self._last_groww_cycle < 10:
+                                        continue
                                     try:
                                         worker.cycle(conn, cfg, settings, overrides)
+                                        if worker.broker_id == 'groww':
+                                            self._last_groww_cycle = time.monotonic()
+                                    except GrowwRateLimited as exc:
+                                        if worker.broker_id == 'groww':
+                                            self._last_groww_cycle = time.monotonic()
+                                        self.logger.info('Groww reversal cycle deferred: %s', exc)
                                     except Exception:
                                         conn.rollback()
                                         self.logger.exception('%s reversal cycle failed closed', worker.broker_id)

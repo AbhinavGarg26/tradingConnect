@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
 import json
+import threading
+import time
 from urllib.parse import urlencode
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -17,6 +19,38 @@ from database.live_market_state import upsert_live_metric
 from market.groww_entry_price import execution_entry_price
 from market.kite_ltp import live_prices
 from market.recovery_gtt import RecoveryGttState, evaluate
+
+
+class GrowwRateLimited(RuntimeError):
+    """A shared Groww API cooldown is active; callers must not retry yet."""
+
+
+_GROWW_API_LOCK = threading.RLock()
+_GROWW_RETRY_AT = 0.0
+_GROWW_FAILURES = 0
+
+
+def _groww_request_allowed() -> None:
+    with _GROWW_API_LOCK:
+        remaining = _GROWW_RETRY_AT - time.monotonic()
+    if remaining > 0:
+        raise GrowwRateLimited(f"Groww API cooldown active; retry in {remaining:.0f}s")
+
+
+def _groww_rate_limited() -> int:
+    """Apply one process-wide 10/20/40/60s cooldown after an HTTP 429."""
+    global _GROWW_RETRY_AT, _GROWW_FAILURES
+    with _GROWW_API_LOCK:
+        delay = min(10 * 2 ** min(_GROWW_FAILURES, 3), 60)
+        _GROWW_FAILURES += 1
+        _GROWW_RETRY_AT = time.monotonic() + delay
+        return delay
+
+
+def _groww_request_succeeded() -> None:
+    global _GROWW_FAILURES
+    with _GROWW_API_LOCK:
+        _GROWW_FAILURES = 0
 
 
 def _tick(price: float) -> float:
@@ -121,6 +155,7 @@ class GrowwRecoveryGttExecutor:
             raise
 
     def _request_impl(self, method: str, path: str, body: dict) -> dict:
+        _groww_request_allowed()
         request = Request(f"{self.BASE_URL}{path}", data=json.dumps(body).encode(), method=method)
         request.add_header("Authorization", f"Bearer {self.access_token}")
         request.add_header("Accept", "application/json")
@@ -136,20 +171,32 @@ class GrowwRecoveryGttExecutor:
                 detail = parsed.get("message") or parsed.get("error") or detail
             except (json.JSONDecodeError, AttributeError):
                 pass
+            if exc.code == 429:
+                delay = _groww_rate_limited()
+                raise GrowwRateLimited(f"Groww {path} rate limited; cooling down for {delay}s") from exc
             raise RuntimeError(f"Groww {path} failed (HTTP {exc.code}): {detail}") from exc
         if payload.get("status") != "SUCCESS":
             raise RuntimeError(payload.get("message") or "Groww GTT request failed")
+        _groww_request_succeeded()
         return payload["payload"]
 
     def _get(self, path: str, params: dict) -> dict:
+        _groww_request_allowed()
         request = Request(f"{self.BASE_URL}{path}?{urlencode(params)}")
         request.add_header("Authorization", f"Bearer {self.access_token}")
         request.add_header("Accept", "application/json")
         request.add_header("X-API-VERSION", "1.0")
-        with urlopen(request, timeout=8) as response:
-            payload = json.loads(response.read())
+        try:
+            with urlopen(request, timeout=8) as response:
+                payload = json.loads(response.read())
+        except HTTPError as exc:
+            if exc.code == 429:
+                delay = _groww_rate_limited()
+                raise GrowwRateLimited(f"Groww {path} rate limited; cooling down for {delay}s") from exc
+            raise RuntimeError(f"Groww {path} failed (HTTP {exc.code})") from exc
         if payload.get("status") != "SUCCESS":
             raise RuntimeError(payload.get("message") or "Groww request failed")
+        _groww_request_succeeded()
         return payload["payload"]
 
 
@@ -199,5 +246,7 @@ class GrowwRecoveryGttMonitor:
                 if ltp <= 0:
                     continue
                 client.process(db, {"exchange": exchange, "segment": segment, "tradingsymbol": symbol, "product": row.get("product") or row.get("product_type") or ("NRML" if segment == "FNO" else "CNC"), "quantity": quantity}, entry, ltp)
+        except GrowwRateLimited as exc:
+            self.logger.info("Groww recovery-GTT check deferred: %s", exc)
         except Exception as exc:
             self.logger.warning("Groww recovery-GTT check failed: %s", exc)

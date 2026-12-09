@@ -18,12 +18,13 @@ TERMINAL = {'COMPLETE', 'CANCELLED', 'REJECTED'}
 
 class GrowwReversalAdapter:
     def __init__(self, kite, token, logger, user_id):
-        self.market_data = kite
+        self.market_data, self.logger = kite, logger
         self.client = GrowwMarketExitExecutor(token, logger, user_id)
         self._instruments = None
         self._day = None
         self.raw_positions = {}
         self.raw_orders = []
+        self._unsupported_position_keys = set()
 
     def instruments(self):
         day = datetime.now(ZoneInfo('Asia/Kolkata')).date()
@@ -77,7 +78,13 @@ class GrowwReversalAdapter:
             product = row['product']
             if row.get('exchange') != 'NSE':
                 if quantity:
-                    raise RuntimeError('Unsupported Groww exchange; reversal risk snapshot incomplete')
+                    key = (str(row.get('exchange')), symbol, product)
+                    if key not in self._unsupported_position_keys:
+                        self.logger.warning(
+                            '[%s] Groww exchange %s is not supported by the reversal strategy; skipping it',
+                            symbol, row.get('exchange'),
+                        )
+                        self._unsupported_position_keys.add(key)
                 continue
             instrument = instruments.get(('NFO', symbol))
             if quantity and not instrument:

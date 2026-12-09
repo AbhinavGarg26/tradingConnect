@@ -15,6 +15,7 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from market.kite_orders import place_protected_market_order
+from market.candle_polling import ClosedCandlePoller, is_rate_limit
 from strategies.groww_orb_intraday import GrowwOrbIntraday
 from trading.strategy_records import StrategyRun, StrategyTrade, StrategyEvent
 
@@ -166,6 +167,13 @@ def close_position(kite, journal, position, spot, reason, *, live):
 
 def run(kite,user_id,*,live=False,poll_seconds=5):
     today=datetime.now(IST).date(); journal=Journal(user_id,today,live); engine=GrowwOrbIntraday(); last=None; position=None
+    # A historical-candle request on every five-second loop was enough to hit
+    # Kite's rate limit.  Ask only after a completed minute is due; on HTTP 429
+    # the poller retries the same minute after a bounded cooldown.
+    # Keep waiting on a sustained 429 rather than terminate the service.  A
+    # live position already has its broker-held stop; no new signal is acted
+    # upon until fresh, consecutive candles can be read again.
+    candle_poller=ClosedCandlePoller(minutes=1,grace_seconds=5,retry_budget_seconds=None)
     nse=next((x for x in kite.instruments("NSE") if x.get("tradingsymbol")=="NIFTY 50"),None)
     if not nse: raise RuntimeError("NIFTY 50 instrument token unavailable")
     instruments=kite.instruments("NFO")
@@ -173,7 +181,18 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
         while datetime.now(IST).date()==today and datetime.now(IST).time()<clock_time(15,31):
             now=datetime.now(IST)
             if now.weekday()>=5 or now.time()<clock_time(9,16): time.sleep(poll_seconds);continue
-            for bar in completed_minute_rows(kite,nse["instrument_token"],today,after=last,now=now):
+            if not candle_poller.due(now):
+                journal.heartbeat();time.sleep(poll_seconds);continue
+            try:
+                rows=completed_minute_rows(kite,nse["instrument_token"],today,after=last,now=now)
+            except Exception as exc:
+                if not is_rate_limit(exc): raise
+                delay=candle_poller.rate_limited(now)
+                log.warning("Kite rate limited Groww ORB candle read; retrying in %ss",delay)
+                journal.event("RATE_LIMIT_COOLDOWN","kite_historical_data",{"retry_in_seconds":delay})
+                journal.heartbeat();time.sleep(poll_seconds);continue
+            candle_poller.success(now)
+            for bar in rows:
                 if last and bar["date"]!=last+timedelta(minutes=1): raise RuntimeError("Missing minute candle; live execution halted")
                 last=bar["date"]; signals=engine.on_bar(bar); spot=Decimal(str(bar["close"]))
                 if position and ((position["side"]=="CE" and spot<position["stop"]) or (position["side"]=="PE" and spot>position["stop"])):

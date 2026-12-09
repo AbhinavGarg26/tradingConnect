@@ -2,6 +2,8 @@ from datetime import date
 import os
 
 os.environ.setdefault("DB_ENCRYPTION_KEY", "unit-test-key-not-used-for-db")
+from datetime import datetime
+from market.candle_polling import ClosedCandlePoller, RateLimitCooldown, is_rate_limit
 from groww_orb_live import available_atm_option
 
 
@@ -24,3 +26,24 @@ def test_later_expiry_is_not_used_when_nearest_expiry_is_occupied():
         assert "nearest expiry" in str(exc)
     else:
         raise AssertionError("must not silently change the strategy expiry")
+
+
+def test_rate_limit_message_is_recognised_and_retried_with_backoff():
+    class KiteError(Exception): pass
+    error=KiteError("Too many requests")
+    now=datetime(2026,12,9,9,31)
+    cooldown=RateLimitCooldown()
+    assert is_rate_limit(error)
+    assert cooldown.rate_limited(now)==10
+    assert not cooldown.ready(now)
+    assert cooldown.ready(datetime(2026,12,9,9,31,10))
+    assert cooldown.rate_limited(datetime(2026,12,9,9,31,10))==20
+
+
+def test_minute_poller_does_not_fetch_repeatedly_inside_same_minute():
+    now=datetime(2026,12,9,9,16,6)
+    poller=ClosedCandlePoller(minutes=1,grace_seconds=5)
+    assert poller.due(now)
+    poller.success(now)
+    assert not poller.due(datetime(2026,12,9,9,16,50))
+    assert poller.due(datetime(2026,12,9,9,17,6))

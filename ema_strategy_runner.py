@@ -62,6 +62,7 @@ def main():
     from trading.ema_worker import Worker
     from trading.ema_feed import Calendar
     from trading.ema_indicator_cache import CachedFeed as Feed
+    from market.candle_polling import RateLimitCooldown, is_rate_limit
     from sqlalchemy import inspect
     from strategies.nifty_daily_ema_monthly import KEY as CALL_KEY,VERSION as CALL_VERSION
     from strategies.nifty_bearish_15m import KEY as PUT_KEY,VERSION as PUT_VERSION,BASELINE
@@ -102,6 +103,7 @@ def main():
         broker=KiteBroker(kite,store) if args.mode=='live' else PaperBroker(kite,store)
         executor=Executor(store,broker,[i for i in kite.instruments('NFO') if i.get('name')=='NIFTY'],calendar)
         worker=Worker(executor,side)
+        rate_limit=RateLimitCooldown()
         try:
             while True:
                 now=datetime.now(IST)
@@ -109,11 +111,25 @@ def main():
                     store.heartbeat(now,'completed');return
                 if now.time()<time(9,15):
                     store.heartbeat(now);retry_clock.sleep(args.poll_seconds);continue
+                if not rate_limit.ready(now):
+                    # Do not submit or reconcile orders while broker state may
+                    # be stale.  Keep the service alive and retry later.
+                    store.heartbeat(now);retry_clock.sleep(args.poll_seconds);continue
                 state=store.state()
-                snapshots=feed.snapshots(now,state['last_processed_candle'] if state else None)
-                for index,snapshot in enumerate(snapshots):
-                    snapshot['is_latest']=index==len(snapshots)-1
-                    worker.step(snapshot,datetime.now(IST))
+                try:
+                    snapshots=feed.snapshots(now,state['last_processed_candle'] if state else None)
+                    for index,snapshot in enumerate(snapshots):
+                        snapshot['is_latest']=index==len(snapshots)-1
+                        worker.step(snapshot,datetime.now(IST))
+                except Exception as exc:
+                    if not is_rate_limit(exc): raise
+                    delay=rate_limit.rate_limited(now)
+                    log.warning('Kite rate limit; pausing EMA broker reads for %s seconds',delay)
+                    store.event('RATE_LIMIT_COOLDOWN','kite_api',{'retry_in_seconds':delay},now)
+                    store.heartbeat(now)
+                    retry_clock.sleep(args.poll_seconds)
+                    continue
+                rate_limit.success()
                 if finish_daily_run(args.strategy,store,datetime.now(IST)):return
                 store.heartbeat(datetime.now(IST))
                 retry_clock.sleep(args.poll_seconds)
