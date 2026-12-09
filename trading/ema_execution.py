@@ -220,7 +220,16 @@ class Executor:
             if quantity<=0:raise ValueError('Invalid lot size')
             contract={'tradingsymbol':c['tradingsymbol'],'expiry':str(expiry),'strike':str(c['strike']),
                       'side':side,'lot_size':quantity,'tick_size':str(c.get('tick_size') or '0.05'),'exchange':'NFO','product':'NRML','signal_index':str(spot)}
-            self.broker.check_entry(contract,quantity,now,self.settings)
+            try:
+                self.broker.check_entry(contract,quantity,now,self.settings)
+            except ValueError as exc:
+                # The approved premium cap is a deliberate no-entry outcome,
+                # not a runner fault.  Keep other quote/data validation errors
+                # visible so a stale or malformed market-data response cannot
+                # be mistaken for a safe skip.
+                if str(exc) == 'One-lot premium exceeds explicit cap; skip without changing strike or size':
+                    raise EntryBlocked(str(exc)) from exc
+                raise
             return contract,quantity
         raise ValueError('No eligible monthly contract; entry blocked')
 
@@ -241,7 +250,7 @@ class Executor:
                     contract,quantity=self.select_contract(pending['side'],now)
                 except EntryBlocked as exc:
                     self.store.cancel_reserved(pending,now,str(exc))
-                    self.store.event('ENTRY_BLOCKED','insufficient_cash',{'message':str(exc)},now)
+                    self.store.event('ENTRY_BLOCKED','pre_submission_guard',{'message':str(exc)},now)
                     return
             else:
                 position=self.store.position()
@@ -260,7 +269,7 @@ class Executor:
                 self.broker.check_entry(intent['contract'],intent['quantity'],now,self.settings)
             except EntryBlocked as exc:
                 self.store.cancel_reserved(pending,now,str(exc))
-                self.store.event('ENTRY_BLOCKED','insufficient_cash',{'message':str(exc)},now)
+                self.store.event('ENTRY_BLOCKED','pre_submission_guard',{'message':str(exc)},now)
                 return
         else:self.broker.check_exit(intent['contract'],intent['quantity'],now,self.settings)
         if not self.store.journal.claim_submission(key):raise ReconciliationRequired('Intent was already claimed')

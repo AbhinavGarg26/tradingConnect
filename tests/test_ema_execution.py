@@ -14,7 +14,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from trading.strategy_records import StrategyRun,StrategyTrade,StrategyEvent
 from trading.strategy_order_intents import StrategyExecutionState,StrategyOrderIntent
-from trading.ema_execution import Store,Executor,ReconciliationRequired
+from trading.ema_execution import Store,Executor,EntryBlocked,ReconciliationRequired
 from trading.ema_worker import Worker
 
 IST=ZoneInfo('Asia/Kolkata')
@@ -227,6 +227,13 @@ class ExecutionRecoveryTests(unittest.TestCase):
         self.worker.step(old,self.now)
         self.assertEqual([],self.broker.sent)
         self.assertIsNone(self.store.position())
+
+    def test_premium_cap_is_a_safe_entry_skip(self):
+        def capped(*args):
+            raise ValueError('One-lot premium exceeds explicit cap; skip without changing strike or size')
+        self.broker.check_entry=capped
+        with self.assertRaises(EntryBlocked):
+            self.executor.select_contract('CE',self.now)
 
 
 if __name__=='__main__':unittest.main()

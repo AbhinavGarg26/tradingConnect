@@ -49,7 +49,12 @@ class ProfitLockJournal:
                     if self.mode == "live":
                         raise RuntimeError("Stale running Profit Lock live session requires review")
                     now = datetime.now(timezone.utc)
-                    running.status = "failed"
+                    # A paper run with no unresolved position has no broker
+                    # state to reconcile after its market date.  It is normal
+                    # for a daily timer to archive it when the next session
+                    # begins, so retain the audit note without reporting a
+                    # strategy failure.  Live sessions remain fail-closed.
+                    running.status = "stopped"
                     running.ended_at = running.heartbeat_at = running.updated_at = now
                     running.error_message = "Paper session expired before next scheduled run"
                     running = None

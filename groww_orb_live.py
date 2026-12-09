@@ -16,7 +16,6 @@ from zoneinfo import ZoneInfo
 
 from market.kite_orders import place_protected_market_order
 from strategies.groww_orb_intraday import GrowwOrbIntraday
-from strategies.nifty_opening_range import current_atm_option
 from trading.strategy_records import StrategyRun, StrategyTrade, StrategyEvent
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -46,6 +45,31 @@ def completed_minute_rows(kite, token, today, *, after=None, now=None):
             continue
         result.append({"date": stamp, **{k: row[k] for k in ("open", "high", "low", "close")}})
     return sorted(result, key=lambda row: row["date"])
+
+
+def available_atm_option(instruments, today, side, spot, unavailable_symbols=()):
+    """Choose the closest free strike in the nearest eligible expiry.
+
+    A position or pending order belonging to somebody else must never be
+    adopted by this strategy.  If ATM is occupied, the next closest strike is
+    still a valid one-lot ORB entry and lets the signal proceed safely.
+    """
+    unavailable = set(unavailable_symbols)
+    choices = [item for item in instruments if item.get("name") == "NIFTY"
+               and item.get("instrument_type") == side and item.get("expiry") is not None
+               and item["expiry"] >= today]
+    if not choices:
+        raise ValueError("No current NIFTY option contract available")
+    expiry = min(item["expiry"] for item in choices)
+    nearest_expiry = [item for item in choices if item["expiry"] == expiry]
+    ranked = sorted(nearest_expiry, key=lambda item: (
+        abs(Decimal(str(item["strike"])) - Decimal(str(spot))),
+        Decimal(str(item["strike"])),
+    ))
+    contract = next((item for item in ranked if item["tradingsymbol"] not in unavailable), None)
+    if contract is None:
+        raise RuntimeError("Every listed contract in the nearest expiry is already in use; refusing entry")
+    return contract
 
 
 class Journal:
@@ -162,16 +186,25 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                 # has begun; the old 15:29 exit attempted after the broker's
                 # 15:26 MIS cut-off and could leave a journal row unresolved.
                 if position or not signals or bar["date"].time() >= MIS_EXIT_START: continue
-                signal=signals[0]; contract=current_atm_option(instruments,today,signal["side"],spot); quantity=int(contract["lot_size"])
+                signal=signals[0]
                 if live:
+                    positions = kite.positions().get("net", [])
+                    orders = kite.orders()
+                    unavailable = {
+                        p.get("tradingsymbol") for p in positions
+                        if p.get("exchange") == "NFO" and int(p.get("quantity") or 0)
+                    }
+                    unavailable.update(
+                        order.get("tradingsymbol") for order in orders
+                        if order.get("exchange") == "NFO" and order.get("status") not in FINAL
+                    )
+                    contract=available_atm_option(instruments,today,signal["side"],spot,unavailable)
+                    quantity=int(contract["lot_size"])
                     from trading.strategy_risk import check_new_entry
                     estimate=quote(kite,"NFO:"+contract["tradingsymbol"]); limits=check_new_entry(user_id,KEY,today,estimate,quantity)
-                    occupied=sum(int(p.get("quantity") or 0) for p in kite.positions().get("net",[])
-                        if p.get("exchange")=="NFO" and p.get("tradingsymbol")==contract["tradingsymbol"])
-                    pending=any(o.get("exchange")=="NFO" and o.get("tradingsymbol")==contract["tradingsymbol"]
-                        and o.get("status") not in FINAL for o in kite.orders())
-                    if occupied or pending:
-                        raise RuntimeError("Selected contract is already in use; refusing to mix a manual position")
+                else:
+                    contract=available_atm_option(instruments,today,signal["side"],spot)
+                    quantity=int(contract["lot_size"])
                 journal.begin(signal,contract,quantity,spot)
                 if live:
                     order,premium=confirm(kite,contract,kite.TRANSACTION_TYPE_BUY,quantity,journal);journal.filled(order,premium)

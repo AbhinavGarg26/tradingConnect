@@ -9,7 +9,8 @@ try:
 except ImportError:
     pytest.skip("Live runner tests require the production SQLAlchemy 2 runtime", allow_module_level=True)
 
-from nifty_noise_area_live import (EntryRejectedBeforeSubmission, confirmed_order,
+from nifty_noise_area_live import (EntryRejectedBeforeSubmission, allocated_quantity,
+                                   available_entry_funds, confirmed_order, protection_is_active,
                                    sl_limit_retry_price, startup_allowed)
 from strategies.nifty_opening_range import IST
 from trading.reference_live_execution import UncertainOrder
@@ -28,6 +29,27 @@ def test_sl_limit_retry_uses_one_percent_above_broker_minimum_on_tick():
 def test_sl_limit_retry_rejects_unknown_or_invalid_broker_minimum():
     assert sl_limit_retry_price("connection timed out", Decimal("115.40"), Decimal("0.05")) is None
     assert sl_limit_retry_price("increasing the limit price above Rs. 115.40", Decimal("115.40"), Decimal("0.05")) is None
+
+
+def test_exchange_acknowledgement_keeps_protection_active():
+    assert protection_is_active("OPEN PENDING")
+    assert protection_is_active("TRIGGER PENDING")
+    assert not protection_is_active("REJECTED")
+
+
+def test_entry_quantity_uses_allocation_and_available_funds_in_whole_lots():
+    contract = {"lot_size": 50}
+    limits = Mock(amount_allocated=Decimal("50000"))
+    # ₹100 premium × 50 units × 1.10 cushion = ₹5,500 per lot.
+    assert allocated_quantity(contract, Decimal("100"), limits, Decimal("50000")) == 450
+    assert allocated_quantity(contract, Decimal("100"), limits, Decimal("16000")) == 100
+
+
+def test_entry_funds_uses_the_lowest_broker_cash_figure():
+    kite = Mock()
+    kite.margins.return_value = {"net": 50000,
+                                 "available": {"cash": 48000, "live_balance": 45000}}
+    assert available_entry_funds(kite) == Decimal("45000")
 
 
 def test_confirmed_order_submits_once_and_requires_full_fill():

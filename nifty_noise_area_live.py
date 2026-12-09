@@ -25,6 +25,7 @@ from trading.reference_live_execution import fresh_price, contract_quantity, ass
 log = logging.getLogger(__name__)
 TAG = "NIFTYNOISEV1"
 _SL_MINIMUM_LIMIT = re.compile(r"increasing the limit price above Rs\.\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+ENTRY_COST_BUFFER = Decimal("1.10")
 
 
 class EntryRejectedBeforeSubmission(RuntimeError):
@@ -43,6 +44,42 @@ def sl_limit_retry_price(message, trigger, tick_size):
     price = ((minimum * Decimal("1.01")) / tick).to_integral_value(
         rounding=ROUND_CEILING) * tick
     return price if price < Decimal(str(trigger)) else None
+
+
+def protection_is_active(status):
+    """Whether Kite still reports the submitted stop as broker-held protection."""
+    return str(status).upper() in {"TRIGGER PENDING", "OPEN", "OPEN PENDING"}
+
+
+def available_entry_funds(kite):
+    """Return the conservative currently available cash reported by Kite."""
+    margins = kite.margins("equity")
+    available = margins.get("available") or {}
+    raw_values = (margins.get("net"), available.get("cash"),
+                  available.get("live_balance"))
+    values = []
+    for value in raw_values:
+        if value is None:
+            continue
+        amount = Decimal(str(value))
+        if not amount.is_finite() or amount < 0:
+            raise RuntimeError("Broker returned an invalid available-funds value")
+        values.append(amount)
+    if not values:
+        raise RuntimeError("Broker did not return available funds")
+    return min(values)
+
+
+def allocated_quantity(contract, premium, limits, funds):
+    """Buy whole lots, capped by both strategy allocation and broker funds."""
+    lot_size = int(contract.get("lot_size") or 0)
+    if lot_size < 1 or premium <= 0 or funds < 0:
+        raise RuntimeError("Invalid option sizing inputs")
+    usable_capital = min(Decimal(str(limits.amount_allocated)), Decimal(str(funds)))
+    # Keep the same 10% entry cushion enforced by check_new_entry, so the
+    # calculated quantity cannot pass sizing and then fail the shared gate.
+    buffered_lot_cost = premium * lot_size * ENTRY_COST_BUFFER
+    return int(usable_capital // buffered_lot_cost) * lot_size
 
 
 def startup_allowed(now):
@@ -240,15 +277,26 @@ class Executor:
         # quote request in the same burst as the option-premium quote.
         spot = signal.index_price
         contract = current_atm_option(self.instruments, datetime.now(IST).date(), signal.action[-2:], spot)
-        quantity = int(contract.get("lot_size") or 0)
-        if quantity < 1: raise RuntimeError("Invalid option lot size")
+        lot_size = int(contract.get("lot_size") or 0)
+        if lot_size < 1: raise RuntimeError("Invalid option lot size")
         assert_no_contract_orders(self.kite, contract)
         if contract_quantity(self.kite, contract) != 0: raise RuntimeError("Selected option contract is occupied")
         premium = fresh_price(self.kite, "NFO:" + contract["tradingsymbol"], datetime.now(IST))
         limits = None
         if self.live:
             from trading.strategy_risk import check_new_entry
+            # Validate the common live-entry guards before reading balance or
+            # calculating a multi-lot order.  The final call below validates
+            # the selected total quantity against the same allocation.
+            limits = check_new_entry(self.user_id, KEY, datetime.now(IST).date(), premium, lot_size)
+            quantity = allocated_quantity(contract, premium, limits, available_entry_funds(self.kite))
+            if not quantity:
+                log.info("Noise Area entry skipped: insufficient allocation or available funds for one lot")
+                engine.reject()
+                return False
             limits = check_new_entry(self.user_id, KEY, datetime.now(IST).date(), premium, quantity)
+        else:
+            quantity = lot_size
         self.journal.reserve_entry(signal, contract, quantity)
         order_id = None
         if self.live:
@@ -286,7 +334,12 @@ class Executor:
                     limit = retry_limit
                     protection = submit_stop(limit)
                 status = self.kite.order_history(protection)[-1]["status"]
-                if status not in {"TRIGGER PENDING", "OPEN"}:
+                # Kite can expose a newly accepted SL order as OPEN PENDING
+                # while it is being acknowledged by the exchange.  It is not
+                # a rejection and must remain in place as protection; treating
+                # it as a failure caused an unnecessary cancellation attempt
+                # (and, on broker internal-error responses, a failed run).
+                if not protection_is_active(status):
                     raise RuntimeError(f"Protection order reached {status}")
                 self.position["protection"] = str(protection)
                 self.journal.event("PROTECTION_SUBMITTED", order_id=str(protection), trigger=trigger, limit=limit)
