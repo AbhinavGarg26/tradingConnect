@@ -174,6 +174,7 @@ class GrowwPositionRiskMonitor:
         ignored_symbols: set[str] | None = None,
         max_loss_amount: float | None = None,
         stop_loss_override_symbols: set[str] | None = None,
+        strategy_owned_symbols: set[str] | None = None,
         now=None,
     ) -> None:
         wall_clock_now = now
@@ -224,6 +225,9 @@ class GrowwPositionRiskMonitor:
                     or 0
                 )
                 if not symbol or broker_entry <= 0:
+                    continue
+                if str(symbol).strip().upper() in (strategy_owned_symbols or set()):
+                    self.logger.info("[%s] Strategy-owned position excluded from Groww risk monitor", symbol)
                     continue
                 overnight = carried_entry_price(row) is not None
                 if overnight and not overnight_protection_active(wall_clock_now):

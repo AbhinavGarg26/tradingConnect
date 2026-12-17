@@ -82,6 +82,7 @@ def process_open_positions(
     positions_response: dict | None = None,
     max_loss_amount: float | None = None,
     stop_loss_override_symbols: set[str] | None = None,
+    strategy_owned_symbols: set[str] | None = None,
     now=None,
 ):
     if positions_response is None:
@@ -122,6 +123,9 @@ def process_open_positions(
 
     for position in open_positions:
         symbol = str(position["tradingsymbol"]).strip().upper()
+        if symbol in (strategy_owned_symbols or set()):
+            logger.info("[%s] Strategy-owned position excluded from general monitor", symbol)
+            continue
         profit_rules_ignored = symbol in ignore_symbol
         stop_loss_overridden = symbol in (stop_loss_override_symbols or set())
 

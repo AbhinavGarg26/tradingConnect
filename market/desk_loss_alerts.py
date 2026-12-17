@@ -1,10 +1,27 @@
 """Trading Desk loss reminders; overrides never silence notifications."""
-from datetime import timedelta
+from datetime import datetime, time, timedelta
 from html import escape
 import math
 from sqlalchemy import text
 
 from market.portfolio_summary import groww_snapshot
+
+
+def recorded_session_charges(db, user_id, now):
+    """Charges on journal rows entered today, grouped by broker.
+
+    Carried positions have entry and exit charges combined in one field, so
+    their current-session portion cannot be identified reliably.
+    """
+    rows = db.execute(text('''SELECT el.provider,
+        COALESCE(SUM(CASE WHEN mt.entry_time >= :start THEN mt.total_charges ELSE 0 END), 0) AS charges,
+        COUNT(*) FILTER (WHERE mt.total_charges IS NULL OR mt.entry_time < :start) AS incomplete
+        FROM market_trades mt JOIN exchange_links el ON el.id=mt.exchange_link_id
+        WHERE mt.user_id=:user AND el.user_id=:user AND el.provider IN ('zerodha','groww')
+          AND mt.entry_time < :end AND (mt.entry_time >= :start OR mt.exit_time >= :start OR mt.status='OPEN')
+        GROUP BY el.provider'''), {'user': user_id, 'start': datetime.combine(now.date(), time.min),
+                                   'end': now.replace(tzinfo=None)}).mappings()
+    return {row['provider']: (float(row['charges']), int(row['incomplete'])) for row in rows}
 
 
 def direction_hint(kite, now):
@@ -48,14 +65,20 @@ def evaluate_desk_loss(db, user_id, kite, funds, state, now, alerter):
         groww = groww_snapshot(db, user_id, kite=kite)
     except Exception:
         groww = None
-    kite_pnl = float(funds['current_pnl'])
-    combined = kite_pnl + float(groww['current_pnl']) if groww is not None and groww['current_pnl'] is not None else None
+    charges = recorded_session_charges(db, user_id, now)
+    kite_charges, kite_incomplete = charges.get('zerodha', (0.0, 0))
+    groww_charges, groww_incomplete = charges.get('groww', (0.0, 0))
+    kite_pnl = float(funds['current_pnl']) - kite_charges
+    groww_pnl = float(groww['current_pnl']) - groww_charges if groww is not None and groww['current_pnl'] is not None else None
+    combined = kite_pnl + groww_pnl if groww_pnl is not None else None
+    charge_note = ('P&amp;L deducts recorded journal charges; unreported fees and unsynced trades may be missing.'
+                   + (' Carried or missing-charge trades need review.' if kite_incomplete or groww_incomplete else ''))
     if combined is not None and not math.isfinite(combined):
         combined = None
     if combined is None:
         message = ('⚠️ <b>Portfolio loss monitoring incomplete</b>\n'
                    'Groww live P&amp;L is unavailable. Combined loss cannot be verified.\n'
-                   f'Kite session P&amp;L: ₹{kite_pnl:,.2f}\nDaily loss limit: ₹{limit:,.2f}')
+                   f'Kite after recorded charges: ₹{kite_pnl:,.2f}\nDaily loss limit: ₹{limit:,.2f}\n{charge_note}')
     elif combined > -limit:
         return
     else:
@@ -68,8 +91,9 @@ def evaluate_desk_loss(db, user_id, kite, funds, state, now, alerter):
         except Exception:
             hint = 'Direction review unavailable: fresh one-minute candles could not be loaded.'
         message = ('🚨 <b>Trading Desk daily loss limit breached</b>\n'
-                   f'Kite: ₹{kite_pnl:,.2f} | Groww: ₹{groww["current_pnl"]:,.2f}\n'
-                   f'Combined realised + open P&amp;L: ₹{combined:,.2f}\n'
+                   f'Kite: ₹{kite_pnl:,.2f} (charges ₹{kite_charges:,.2f}) | Groww: ₹{groww_pnl:,.2f} (charges ₹{groww_charges:,.2f})\n'
+                   f'Combined realised + open P&amp;L after recorded charges: ₹{combined:,.2f}\n'
+                   f'{charge_note}\n'
                    f'Daily loss limit: ₹{limit:,.2f}\n'
                    'Pause new risk and review exposure. Reminder repeats every five minutes while breached.\n'
                    + (f'Risk override active until {escape(str(override))}; reminders remain active.\n'

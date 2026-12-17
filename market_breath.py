@@ -115,7 +115,9 @@ def _monitor_groww_positions(
             with get_db() as db:
                 settings.refresh(db, user_id)
                 from trading.repositories import RiskOverrideRepo
+                from trading.strategy_position_ownership import active_strategy_symbols
                 stop_loss_overrides = RiskOverrideRepo.active_stop_loss_symbols(db, user_id)
+                strategy_symbols = active_strategy_symbols(db, user_id)
                 if settings.groww_enabled:
                     monitor.run_if_due(
                         db,
@@ -123,6 +125,7 @@ def _monitor_groww_positions(
                         ignored_symbols=set(IGNORE_SYMBOL) | settings.ignored_symbols,
                         max_loss_amount=settings.max_loss_amount,
                         stop_loss_override_symbols=stop_loss_overrides,
+                        strategy_owned_symbols=strategy_symbols,
                     )
         except Exception as exc:
             logger.exception("Groww risk-monitor worker failed: %s", exc)
@@ -245,9 +248,11 @@ if __name__ == "__main__":
                     account_risk_monitor.run_if_due(kite, db)
                     ignored_symbols = set(IGNORE_SYMBOL) | auto_exit_settings.ignored_symbols
                     from trading.repositories import RiskOverrideRepo
+                    from trading.strategy_position_ownership import active_strategy_symbols
                     stop_loss_overrides = RiskOverrideRepo.active_stop_loss_symbols(db, user_id)
+                    strategy_symbols = active_strategy_symbols(db, user_id)
                     groww_recovery_monitor.run_if_due(
-                        db, now_monotonic, ignored_symbols=ignored_symbols
+                        db, now_monotonic, ignored_symbols=ignored_symbols | strategy_symbols
                     )
                     pos_count = process_open_positions(
                         ignored_symbols,
@@ -265,6 +270,7 @@ if __name__ == "__main__":
                         positions_response=positions_response,
                         max_loss_amount=auto_exit_settings.max_loss_amount,
                         stop_loss_override_symbols=stop_loss_overrides,
+                        strategy_owned_symbols=strategy_symbols,
                     )
 
                     if publish_live_state:

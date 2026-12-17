@@ -124,6 +124,7 @@ class ReversalWorker:
             stop_event.wait(2)
 
     def cycle(self, conn, cfg, settings, overrides):
+        from trading.strategy_position_ownership import active_strategy_symbols
         now = datetime.now(IST)
         if now.weekday() >= 5 or not '09:15' <= now.strftime('%H:%M') < '15:30':
             return
@@ -157,6 +158,7 @@ class ReversalWorker:
         if state.get('pending') and pending_owner != self.broker_id:
             return
         positions = self.kite.positions().get('net', [])
+        strategy_symbols = active_strategy_symbols(conn, self.user_id)
         pnl = sum(float(p.get('pnl') or 0) for p in positions)
         budget = float(config['reversal_daily_loss_limit']) + min(pnl, 0)
         pending = state.get('pending')
@@ -165,7 +167,7 @@ class ReversalWorker:
             save()
             pending = None
         if pending:
-            self.advance(pending, positions, now, cutoff, budget, config, settings, overrides, save)
+            self.advance(pending, positions, now, cutoff, budget, config, settings, overrides, save, strategy_symbols)
             return
         if budget <= 0 or now.time() >= cutoff or state.get('count', 0) >= limit:
             return
@@ -175,7 +177,8 @@ class ReversalWorker:
             self.instruments = self.kite.instruments()
             self.instrument_day = now.date()
         by_token = {int(i['instrument_token']): i for i in self.instruments}
-        active = [p for p in positions if int(p.get('quantity', 0)) > 0 and p['tradingsymbol'] not in settings.ignored_symbols | overrides]
+        active = [p for p in positions if int(p.get('quantity', 0)) > 0
+                  and p['tradingsymbol'] not in settings.ignored_symbols | overrides | strategy_symbols]
         self.exits.remove_missing({self.entries.position_key(p) for p in positions if p.get('quantity')})
         for p in active:
             instrument = by_token.get(int(p['instrument_token']), {})
@@ -223,10 +226,10 @@ class ReversalWorker:
             # Broker positions contain datetimes; persist only execution fields.
             state['pending']['position'] = {k: p[k] for k in ('exchange','tradingsymbol','product','quantity','instrument_token')}
             save()
-            self.advance(state['pending'], positions, now, cutoff, budget, config, settings, overrides, save)
+            self.advance(state['pending'], positions, now, cutoff, budget, config, settings, overrides, save, strategy_symbols)
             break
 
-    def advance(self, pending, positions, now, cutoff, budget, config, settings, overrides, save):
+    def advance(self, pending, positions, now, cutoff, budget, config, settings, overrides, save, strategy_symbols=None):
         status = pending['status']
         if status in ('DONE', 'SKIPPED'):
             # Retain audit history while releasing the single pending slot.
@@ -240,6 +243,8 @@ class ReversalWorker:
             # Unknown submission outcome intentionally stays blocked for reconciliation.
             return
         p = pending['position']
+        if p['tradingsymbol'] in (strategy_symbols or set()):
+            pending['status'] = 'SKIPPED'; save(); return
         trigger = datetime.fromisoformat(pending['trigger'])
         remaining = [x for x in positions if self.entries.position_key(x) == self.entries.position_key(p) and x.get('quantity')]
         expired = (now-trigger).total_seconds() > float(config['reversal_confirmation_window_seconds'])
