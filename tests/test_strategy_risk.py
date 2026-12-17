@@ -131,3 +131,35 @@ def test_disabled_strategy_still_monitors_and_exits_open_trade(monkeypatch):
 
     strategy_guardian.monitor_cycle(FakeKite(), 42)
     assert exits == [("hard_risk_per_trade", Decimal("90"))]
+
+
+def test_guardian_keeps_confirmed_stop_during_quote_outage(monkeypatch):
+    setting = SimpleNamespace(user_id=42, strategy_key="nifty_noise_area",
+                              live_enabled=True, stop_mode="broker_stop_limit",
+                              risk_per_trade=Decimal("500"), max_daily_loss=Decimal("4500"),
+                              adverse_action="emergency_exit")
+    trade = SimpleNamespace(id=7, user_id=42, strategy_key=setting.strategy_key,
+                            status="open", option_symbol="NIFTYTESTPE", quantity=65,
+                            entry_premium=Decimal("100"), protection_order_id="sl-7",
+                            protection_trigger=Decimal("92"), trading_date=datetime.now().date())
+
+    class FakeDb:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def scalars(self, query):
+            entity = query.column_descriptions[0]["entity"]
+            return [setting] if entity.__name__ == "StrategyRiskSetting" else [trade]
+        def expunge_all(self): pass
+
+    monkeypatch.setattr(strategy_guardian, "get_db", FakeDb)
+    monkeypatch.setattr(strategy_guardian, "heartbeat", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(strategy_guardian, "order_last", lambda *_args: {"status": "TRIGGER PENDING"})
+    exits = []
+    monkeypatch.setattr(strategy_guardian, "emergency_exit", lambda *_args, **_kwargs: exits.append(True))
+    strategy_guardian.QUOTE_FAILURES.clear()
+
+    class FakeKite:
+        def quote(self, _symbols): raise RuntimeError("Option quote is unavailable")
+
+    strategy_guardian.monitor_cycle(FakeKite(), 42)
+    assert exits == []

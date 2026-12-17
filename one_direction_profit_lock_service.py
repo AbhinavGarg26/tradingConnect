@@ -110,8 +110,12 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             if executor.position:
                 raise RuntimeError("Paper position crossed session boundary; reconcile the prior run")
             journal.finish("completed"); return
-        if now.weekday() >= 5 or not clock_time(9, 15) <= now.time() <= clock_time(15, 20):
+        if now.weekday() >= 5 or now.time() < clock_time(9, 15):
             sleep_fn(poll_seconds); continue
+        if now.time() > clock_time(15, 20):
+            if executor.position:
+                raise RuntimeError("Session ended with an open option; reconcile manually")
+            journal.finish("completed"); return
         snapshot = completed_trend_snapshot(now)
         if snapshot is None:
             sleep_fn(poll_seconds); continue

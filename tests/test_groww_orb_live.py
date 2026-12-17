@@ -4,7 +4,8 @@ import os
 os.environ.setdefault("DB_ENCRYPTION_KEY", "unit-test-key-not-used-for-db")
 from datetime import datetime
 from market.candle_polling import ClosedCandlePoller, RateLimitCooldown, is_rate_limit
-from groww_orb_live import available_atm_option
+from groww_orb_live import _interrupted, available_atm_option
+import signal
 
 
 def _contract(strike, symbol, expiry=date(2026, 12, 10)):
@@ -47,3 +48,12 @@ def test_minute_poller_does_not_fetch_repeatedly_inside_same_minute():
     poller.success(now)
     assert not poller.due(datetime(2026,12,9,9,16,50))
     assert poller.due(datetime(2026,12,9,9,17,6))
+
+
+def test_managed_stop_becomes_a_journalled_interruption():
+    try:
+        _interrupted(signal.SIGTERM, None)
+    except KeyboardInterrupt as exc:
+        assert "SIGTERM" in str(exc)
+    else:
+        raise AssertionError("managed stop must interrupt the runner")

@@ -26,6 +26,13 @@ from trading.strategy_risk import StrategyGuardianStatus, StrategyRiskSetting
 log = logging.getLogger(__name__)
 FINAL = {"COMPLETE", "REJECTED", "CANCELLED"}
 QUOTE_FAILURES = {}
+# An accepted stop-limit remains broker-held protection even if the quote feed
+# is temporarily unavailable.  Do not turn a market-data outage into an
+# unnecessary market exit while one of these states is confirmed.
+ACTIVE_PROTECTION_STATES = {
+    "OPEN PENDING", "OPEN", "TRIGGER PENDING", "PUT ORDER REQ RECEIVED",
+    "VALIDATION PENDING", "MODIFY PENDING", "MODIFY VALIDATION PENDING",
+}
 
 
 def heartbeat(user_id, strategy_key, status="healthy", message=None):
@@ -299,6 +306,18 @@ def monitor_cycle(kite, user_id):
         except Exception as exc:
             heartbeat(user_id, trade.strategy_key, "degraded", str(exc)[:500])
             if "quote" in str(exc).lower() and trade.protection_order_id:
+                # A confirmed broker stop is sufficient protection during a
+                # quote outage.  Keep it live and retry on the next guardian
+                # cycle; emergency exits are reserved for absent or
+                # unconfirmable protection.
+                try:
+                    protection = order_last(kite, trade.protection_order_id)
+                    if protection.get("status") in ACTIVE_PROTECTION_STATES:
+                        log.warning("Quote unavailable for protected trade %s; retaining active broker stop %s",
+                                    trade.id, trade.protection_order_id)
+                        continue
+                except Exception:
+                    pass
                 QUOTE_FAILURES[trade.id] = QUOTE_FAILURES.get(trade.id, 0) + 1
                 if QUOTE_FAILURES[trade.id] < 3:
                     log.warning("Quote unavailable for protected trade %s (%s/3); retrying",

@@ -9,6 +9,7 @@ execution -- the replay remains the independent paper-evidence source.
 from __future__ import annotations
 import argparse
 import logging
+import signal
 import time
 from datetime import datetime, timedelta, timezone, time as clock_time
 from decimal import Decimal
@@ -165,6 +166,11 @@ def close_position(kite, journal, position, spot, reason, *, live):
     order,premium=confirm(kite,position["contract"],kite.TRANSACTION_TYPE_SELL,position["contract"]["lot_size"],journal,exit_order=True)
     journal.exit(order,premium,reason,spot)
 
+
+def _interrupted(signum, frame):
+    """Turn a managed service stop into a journalled runner outcome."""
+    raise KeyboardInterrupt(f"Received {signal.Signals(signum).name}")
+
 def run(kite,user_id,*,live=False,poll_seconds=5):
     today=datetime.now(IST).date(); journal=Journal(user_id,today,live); engine=GrowwOrbIntraday(); last=None; position=None
     # A historical-candle request on every five-second loop was enough to hit
@@ -238,7 +244,7 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
             journal.heartbeat();time.sleep(poll_seconds)
         if position: raise RuntimeError("Session ended with an open option; reconcile manually")
         journal.finish("completed")
-    except Exception as exc:
+    except BaseException as exc:
         journal.finish("failed",str(exc));raise
 
 def main():
@@ -247,5 +253,7 @@ def main():
     from trading.user_token import fetch_user_token
     logging.basicConfig(level=logging.INFO);kite,user_id=fetch_user_token(log,a.user_id);kite.profile()
     if user_id!=a.user_id: raise RuntimeError("Authenticated account does not match requested user")
+    signal.signal(signal.SIGINT,_interrupted)
+    signal.signal(signal.SIGTERM,_interrupted)
     run(kite,user_id,live=a.live,poll_seconds=a.poll_seconds)
 if __name__=="__main__": main()
