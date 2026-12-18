@@ -66,10 +66,12 @@ class FeedAndBrokerTests(unittest.TestCase):
     def test_buy_limit_enforces_total_premium_cap(self):
         kite=Mock();kite.place_order.return_value='mock-order'
         broker=KiteBroker(kite,Mock())
+        broker.premium=Mock(return_value=Decimal('450.02'))
         broker.submit({'tradingsymbol':'TESTPE','tick_size':'0.05'},'BUY',65,'mock-tag',datetime.now(IST))
         args=kite.place_order.call_args.kwargs
         self.assertEqual('LIMIT',args['order_type'])
         self.assertLessEqual(Decimal(str(args['price']))*args['quantity'],Decimal('30000'))
+        self.assertEqual(Decimal('450.05'),Decimal(str(args['price'])))
 
 
 if __name__=='__main__':unittest.main()

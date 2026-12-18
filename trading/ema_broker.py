@@ -1,12 +1,12 @@
 """Explicit Kite adapter and durable quote-based PAPER adapter for EMA strategies."""
 from datetime import datetime
-from decimal import Decimal,ROUND_DOWN
+from decimal import Decimal,ROUND_DOWN,ROUND_UP
 import time
 from zoneinfo import ZoneInfo
 from sqlalchemy import select
 from trading.strategy_order_intents import StrategyOrderIntent
 from trading.strategy_records import StrategyTrade
-from strategies.nifty_daily_ema_monthly import quote_fill
+from strategies.nifty_daily_ema_monthly import Settings,quote_fill
 from trading.ema_execution import ReconciliationRequired, EntryBlocked
 
 IST=ZoneInfo('Asia/Kolkata')
@@ -75,8 +75,15 @@ class KiteBroker(Quotes):
         if side=='BUY':
             tick=Decimal(c.get('tick_size','0.05'))
             if not tick.is_finite() or tick<=0:raise ValueError('Invalid option tick size')
-            limit=(Decimal('30000')/quantity/tick).to_integral_value(rounding=ROUND_DOWN)*tick
-            # A buy LIMIT, unlike a market order, bounds total paid premium.
+            cap=(Decimal('30000')/quantity/tick).to_integral_value(rounding=ROUND_DOWN)*tick
+            ask=self.premium(c,quantity,True,now,Settings(Decimal('30000')))
+            # Use the executable ask, rather than the distant premium ceiling.
+            # A limit parked at the cap can fall outside Zerodha's dynamic LPP
+            # range even though the verified ask is valid.  Rounding upward is
+            # necessary because a buy limit below the ask is not executable.
+            limit=(ask/tick).to_integral_value(rounding=ROUND_UP)*tick
+            if limit>cap:raise EntryBlocked('One-lot premium exceeds explicit cap; skip without changing strike or size')
+            # A buy LIMIT at the current ask bounds total paid premium.
             return str(self.kite.place_order(variety='regular',exchange='NFO',tradingsymbol=c['tradingsymbol'],
                 transaction_type='BUY',quantity=quantity,product='NRML',order_type='LIMIT',
                 price=float(limit),validity='DAY',tag=tag))
