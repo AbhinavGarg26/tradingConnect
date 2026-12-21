@@ -38,4 +38,6 @@ def fetch_user_token(logger, user_id: int | None = None):
     from trading.order_failure_alerts import instrument_kite
     instrument_kite(kite, user_id)
 
+    from trading.kite_reads import coordinate_reads
+    coordinate_reads(kite, user_id)
     return kite, user_id

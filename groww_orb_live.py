@@ -135,6 +135,13 @@ def quote(kite, symbol):
 
 def confirm(kite, contract, transaction, quantity, journal, *, exit_order=False):
     order=place_protected_market_order(kite,variety=kite.VARIETY_REGULAR,exchange="NFO",tradingsymbol=contract["tradingsymbol"],transaction_type=transaction,quantity=quantity,product=kite.PRODUCT_MIS,order_type=kite.ORDER_TYPE_MARKET,validity=kite.VALIDITY_DAY,tag=TAG)
+    if exit_order:
+        from trading.database import get_db
+        with get_db() as db:
+            row = db.get(StrategyTrade, journal.trade_id, with_for_update=True)
+            if row.status != "exit_pending":
+                raise RuntimeError("Exit reservation changed")
+            row.exit_order_id = str(order)
     for _ in range(20):
         state=kite.order_history(order)[-1]
         if state["status"]=="COMPLETE" and int(state.get("filled_quantity") or 0)==quantity: return str(order),Decimal(str(state["average_price"]))
@@ -156,15 +163,41 @@ def close_position(kite, journal, position, spot, reason, *, live):
     """Close only the recorded lot; live exits first cancel the broker stop."""
     if not live:
         journal.exit(None,quote(kite,"NFO:"+position["contract"]["tradingsymbol"]),reason,spot); return
-    from strategy_guardian import cancel_protection, finish_exit
+    from strategy_guardian import cancel_protection, finish_exit, reserve_exit, mark_reconcile
+    from trading.trade_execution_lock import trade_execution_lock
     from trading.database import get_db
-    with get_db() as db:
-        trade=db.get(StrategyTrade,journal.trade_id);db.expunge(trade)
-    completed=cancel_protection(kite,trade)
-    if completed is not None:
-        finish_exit(trade.id,trade.protection_order_id,completed["average_price"],"broker_stop"); return
-    order,premium=confirm(kite,position["contract"],kite.TRANSACTION_TYPE_SELL,position["contract"]["lot_size"],journal,exit_order=True)
-    journal.exit(order,premium,reason,spot)
+    with trade_execution_lock(journal.trade_id) as acquired:
+        if not acquired:
+            raise RuntimeError("Guardian owns exit; verify completion")
+        with get_db() as db:
+            trade = db.get(StrategyTrade, journal.trade_id)
+            db.expunge(trade)
+        if trade.status == "closed":
+            return
+        contract = position["contract"]
+        if (trade.option_symbol != contract["tradingsymbol"] or trade.quantity != contract["lot_size"]
+                or trade.mode != "live" or trade.strategy_key != KEY or trade.user_id != journal.user_id):
+            raise RuntimeError("Strategy ownership mismatch")
+        if not reserve_exit(trade.id, reason):
+            raise RuntimeError("Exit already reserved")
+        try:
+            completed = cancel_protection(kite, trade)
+            if completed is not None:
+                finish_exit(trade.id, trade.protection_order_id, completed["average_price"], "broker_stop")
+                return
+            owned = sum(int(r["quantity"]) for r in kite.positions()["net"]
+                        if r["exchange"] == "NFO" and r["product"] == kite.PRODUCT_MIS
+                        and r["tradingsymbol"] == trade.option_symbol)
+            if owned != trade.quantity or any(
+                    r["exchange"] == "NFO" and r["tradingsymbol"] == trade.option_symbol
+                    and r["status"] not in FINAL for r in kite.orders()):
+                raise RuntimeError("Broker lot mismatch or conflicting order")
+            order, premium = confirm(kite, contract, kite.TRANSACTION_TYPE_SELL,
+                                     trade.quantity, journal, exit_order=True)
+            journal.exit(order, premium, reason, spot)
+        except Exception as exc:
+            mark_reconcile(trade.id, str(exc))
+            raise
 
 
 def _interrupted(signum, frame):
@@ -182,7 +215,7 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
     candle_poller=ClosedCandlePoller(minutes=1,grace_seconds=5,retry_budget_seconds=None)
     nse=next((x for x in kite.instruments("NSE") if x.get("tradingsymbol")=="NIFTY 50"),None)
     if not nse: raise RuntimeError("NIFTY 50 instrument token unavailable")
-    instruments=kite.instruments("NFO")
+    instruments=[row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
     try:
         while datetime.now(IST).date()==today and datetime.now(IST).time()<clock_time(15,31):
             now=datetime.now(IST)

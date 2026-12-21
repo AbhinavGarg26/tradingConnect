@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en-IN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NIFTY opening trail | Daily option P&amp;L</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#192f40;font:15px/1.5 -apple-system,BlinkMacSystemFont,Arial,sans-serif}main{max-width:1220px;margin:auto;padding:32px 30px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px;margin:6px 0}h2{font-size:19px;margin:0 0 10px}small,.sub{color:#4f6677;font-size:14px}header,.row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}.tag{color:#126651;font-size:12px;font-weight:700;letter-spacing:1.7px}select{font:inherit;color:#16384b;background:white;border:1px solid #bdcbd4;padding:7px;border-radius:6px;margin-left:7px}section{margin:22px 0;background:white;border:1px solid #dce4e8;border-radius:12px;overflow:hidden}.stats{display:grid;grid-template-columns:1.2fr repeat(3,1fr);border:none}.stats div{padding:18px 22px;border-right:1px solid #e3e9ed}.stats b{display:block;font-size:26px;letter-spacing:-.5px}.stats div:first-child{background:#123a4a;color:white}.note{padding:14px 18px;background:#fff6df;border-left:3px solid #c38e21;color:#694b14}.info{padding:20px}.scroll{overflow:auto}table{border-collapse:collapse;width:100%;white-space:nowrap;font-size:14px;font-variant-numeric:tabular-nums}th,td{padding:10px 12px;text-align:right;border-bottom:1px solid #e6edf0}th{background:#eaf0f3;color:#476173;font-size:12px}td:first-child,th:first-child,td:nth-child(2),th:nth-child(2){text-align:left}td:first-child,th:first-child{padding-left:20px}td:last-child,th:last-child{padding-right:20px}tfoot td{font-weight:700;background:#e9f0f4}.up{color:#006b50}.down{color:#ac3826}.off{color:#70808c;background:#f9fafb}.off td{padding-top:6px;padding-bottom:6px}.row h2{margin:0}.grid{display:grid;grid-template-columns:1fr 1.4fr;gap:26px}.grid section{margin:0}.info p+p{margin-top:10px}.fee{display:flex;justify-content:space-between;border-bottom:1px solid #e6edf0;padding:5px 0}.fee:last-child{font-weight:700}a{color:#125e76}footer{font-size:13px;padding:20px 0;color:#4f6677}label{font-weight:500;font-size:14px}input{accent-color:#126651}.stats b,.fee{font-variant-numeric:tabular-nums}
+@media(max-width:780px){main{padding:18px 12px}.stats{grid-template-columns:1fr 1fr}.stats b{font-size:21px}.stats div{padding:14px}.grid{grid-template-columns:1fr}h1{font-size:26px}}
+@media print{main{padding:0}body{background:white;font-size:11px}.stats b{font-size:18px}.stats div{padding:6px}.scroll{overflow:visible}th,td{padding:4px!important;font-size:10px}section{margin:12px 0;break-inside:avoid}.grid{grid-template-columns:1fr 1.4fr}.info{padding:10px}.stats{grid-template-columns:repeat(4,1fr)}}
+</style>
+<main>
+<header><div><p class="tag">NIFTY 50 &nbsp; / &nbsp; PAPER ESTIMATE</p><h1>Daily option P&amp;L</h1><p class="sub" id="dates"></p></div>
+<label>Slippage per unit, each side <select id="slip"></select></label></header>
+<section class="stats" id="stats"></section>
+<p class="note" id="warning"></p>
+<section><div class="row info"><h2>Session ledger <small> &nbsp; INR</small></h2><label><input type="checkbox" id="hide"> Show trades only</label></div>
+<div class="scroll"><table><thead><tr><th>Session</th><th>Weekly option</th><th>Exit bar</th><th>Entry est.</th><th>Exit est.</th><th>Gross</th><th>Slippage</th><th>Charges</th><th>Net P&amp;L</th><th>Running net</th></tr></thead><tbody id="lines"></tbody><tfoot id="total"></tfoot></table></div>
+<div class="info sub">Entry and exit premiums are estimated before slippage. The exit time marks the start of the 15-second interval containing the exit. All times are IST. A dash indicates no trade or unavailable data. An asterisk means the premium estimate was constrained to its minute range.</div>
+</section>
+<div class="grid"><section class="info"><h2>Brokerage and taxes</h2><div id="fees"></div></section>
+<section class="info"><h2>How to read this estimate</h2>
+<p>Each entry follows the first 15 seconds of momentum. One nearest-weekly ATM option is bought. The 10-point spot stop trails by 40 after a 50-point gain, then by 15 after a 125-point gain. Any remaining position exits at 10:00.</p>
+<p>The option archive contains one-minute bars. Each premium estimate blends the minute’s open and close after adjusting both to the signal’s spot price using an assumed delta of +0.50 for calls or −0.50 for puts. Estimates stay within the observed range and round to the option tick.</p>
+<p>For a stop in the entry interval, time value is held constant. The 10:00 exit uses the recorded option open. Slippage is an extra execution cost and can take effective prices beyond the observed range. The earlier two-point index cost is excluded.</p>
+<p id="sensitivity"></p></section></div>
+<footer>Data from the project’s NIFTY spot and option tables and the <a href="https://github.com/technovusin/nifty50-historical-data/tree/main/15sec/2026">15-second index archive</a>. Estimated using <a href="https://zerodha.com/charges/">Zerodha retail charges</a>. Two executed orders per trade. Actual quotes, spreads, tax rounding and fills may differ.</footer>
+</main>
+<script>
+const report=__DATA__;
+const el=id=>document.getElementById(id);
+const fmt=n=>Number(n).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
+const rs=n=>(n<0?"−":"")+"₹"+fmt(Math.abs(n));
+const date=(s,year=false)=>new Date(s+"T00:00:00Z").toLocaleDateString("en-GB",{day:"numeric",month:"short",year:year?"numeric":undefined,timeZone:"UTC"});
+const tone=n=>n>0?"up":n<0?"down":"";
+for(const k of Object.keys(report.views))el("slip").add(new Option("₹"+k,k));
+el("slip").value="1.00";
+function refresh(){
+ const {summary:s,days}=report.views[el("slip").value],lot=days.find(r=>r.quantity).quantity;
+ el("dates").textContent=date(days[0].day)+" – "+date(days.at(-1).day,true)+"   •   "+s.trades+" trades in "+s.sessions+" sessions   •   One lot of "+lot;
+ el("stats").innerHTML=[["Net estimate",s.net],["Gross P&L",s.gross],["Slippage",s.slippage],["Brokerage & taxes",s.charges]].map(([label,v])=>'<div>'+label+'<b>'+rs(v)+'</b></div>').join("");
+ el("warning").textContent=s.wins+" of "+s.trades+" trades were profitable. Excluding the best trade, the result was "+rs(s.excluding_best)+". The total excludes "+s.unpriced+" signals without usable option data.";
+ let rows="";
+ for(const r of days){
+  if(r.status!=="Estimated"){
+   if(!el("hide").checked)rows+='<tr class="off"><td>'+date(r.day)+'</td><td>'+r.status+'</td><td colspan="6"></td><td>'+(r.net===undefined?"—":"0.00")+'</td><td>'+fmt(r.cumulative)+'</td></tr>';
+   continue;
+  }
+  const option=date(r.expiry)+" · "+Number(r.strike).toLocaleString("en-IN")+" "+r.side;
+  rows+='<tr><td>'+date(r.day)+'</td><td>'+option+'</td><td>'+r.exit_bar+'</td><td>'+fmt(r.entry_mark)+(r.clipped?"*":"")+'</td><td>'+fmt(r.exit_mark)+'</td><td>'+fmt(r.gross)+'</td><td>'+fmt(r.slippage)+'</td><td>'+fmt(r.charges)+'</td><td class="'+tone(r.net)+'"><b>'+fmt(r.net)+'</b></td><td>'+fmt(r.cumulative)+'</td></tr>';
+ }
+ el("lines").innerHTML=rows;
+ el("total").innerHTML='<tr><td colspan="5">Total</td><td>'+fmt(s.gross)+'</td><td>'+fmt(s.slippage)+'</td><td>'+fmt(s.charges)+'</td><td>'+fmt(s.net)+'</td><td>'+fmt(s.net)+'</td></tr>';
+ const fees={brokerage:"Brokerage · ₹20 per order",exchange:"NSE · 0.03553%",stt:"STT · 0.15% on sales",stamp:"Stamp duty · 0.003% on buys",sebi:"SEBI · ₹10 per crore",gst:"GST · 18% on taxable charges",charges:"Total"};
+ el("fees").innerHTML=Object.entries(fees).map(([k,v])=>'<div class="fee"><span>'+v+'</span><span>'+rs(s[k])+'</span></div>').join("");
+ el("sensitivity").textContent="At ₹1 slippage per side, changing absolute delta to 0.40 gives "+rs(report.sensitivity.delta40.net)+" net. At 0.60 the estimate is "+rs(report.sensitivity.delta60.net)+". These scenarios are illustrative.";
+}
+el("slip").onchange=el("hide").onchange=refresh;refresh();
+</script></html>

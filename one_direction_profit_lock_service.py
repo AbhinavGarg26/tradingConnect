@@ -80,7 +80,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
     from trading.one_direction_profit_lock_execution import ProfitLockExecutor
     from trading.one_direction_profit_lock_journal import ProfitLockJournal
     now_fn = now_fn or (lambda: datetime.now(IST)); sleep_fn = sleep_fn or time.sleep
-    instruments = kite.instruments("NFO")
+    instruments = [row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
     if check:
         spot = Decimal(str(kite.ltp(["NSE:NIFTY 50"])["NSE:NIFTY 50"]["last_price"]))
         contracts = {side: nearest_weekly_atm(instruments, now_fn().date(), side, spot)
@@ -103,6 +103,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
     executor = ProfitLockExecutor(kite, instruments, journal, user_id, live=live, now_fn=now_fn)
     executor.restore(journal.restored_runtime)
     last_candle = None
+    next_idle_beat = time.monotonic() + 30
     try:
       while True:
         now = now_fn()
@@ -110,6 +111,14 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             if executor.position:
                 raise RuntimeError("Paper position crossed session boundary; reconcile the prior run")
             journal.finish("completed"); return
+        # Only a progressing loop may report liveness. Open positions already
+        # refresh heartbeat through save_state on every successful iteration.
+        if time.monotonic() >= next_idle_beat:
+            next_idle_beat = time.monotonic() + 30
+            try:
+                journal.heartbeat()
+            except Exception:
+                log.exception("Idle heartbeat unavailable")
         if now.weekday() >= 5 or now.time() < clock_time(9, 15):
             sleep_fn(poll_seconds); continue
         if now.time() > clock_time(15, 20):
@@ -143,6 +152,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
                 journal.save_state(gate.state(), {})
             else:
                 journal.save_state(gate.state(), {"peak": str(position.peak)})
+            next_idle_beat = time.monotonic() + 30
             sleep_fn(poll_seconds); continue
         if last_candle == snapshot.observed_at:
             sleep_fn(poll_seconds); continue
@@ -155,6 +165,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             log.info("PAPER ENTRY BLOCKED side=%s reason=%s", side, reason); continue
         position = executor.enter(side, snapshot, gate)
         journal.save_state(gate.state(), {"peak": str(position.peak)})
+        next_idle_beat = time.monotonic() + 30
         log.info("%s BUY %s qty=%s premium=%s stop=%s expiry=%s", "LIVE" if live else "PAPER",
                  position.contract["tradingsymbol"], position.quantity, position.entry,
                  position.stop, position.contract["expiry"])

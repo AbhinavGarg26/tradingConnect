@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh equity paper research candles after close
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/home/ubuntu/tradingConnect
+ExecStart=/home/ubuntu/tradingConnect/.venv/bin/python -u equity_feed_refresh.py
+Nice=10
+TimeoutStartSec=40min

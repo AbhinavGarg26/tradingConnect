@@ -54,6 +54,13 @@ class Store:
         with self.factory() as db:
             db.add(StrategyEvent(strategy_run_id=self.run_id,occurred_at=now,action=action,reason=reason,details=details))
 
+    def unresolved_trade(self):
+        # Invalidated simulations have no exposure. Never relax live ownership checks.
+        terminal = ('closed', 'rejected', 'invalidated') if self.mode == 'paper' else ('closed', 'rejected')
+        return select(StrategyTrade.id).where(
+            StrategyTrade.user_id == self.user_id, StrategyTrade.strategy_key == self.key,
+            StrategyTrade.mode == self.mode, StrategyTrade.status.notin_(terminal)).limit(1)
+
     def initialize(self,candle_time):
         state=self.state()
         if state:
@@ -61,10 +68,7 @@ class Store:
                 raise ReconciliationRequired('Checkpoint version/configuration differs; explicit migration required')
             return state
         with self.factory() as db:
-            old=list(db.scalars(select(StrategyTrade).where(StrategyTrade.user_id==self.user_id,
-                StrategyTrade.strategy_key==self.key,StrategyTrade.mode==self.mode,
-                StrategyTrade.status.notin_(['closed','rejected']))))
-            if old:
+            if db.scalar(self.unresolved_trade()):
                 raise ReconciliationRequired('Existing trade without checkpoint; reconcile ownership before initialization')
         self.journal.save_checkpoint(user_id=self.user_id,strategy_key=self.key,strategy_version=self.version,mode=self.mode,
             expected_revision=0,candle_time=candle_time,position_trade_id=None,pending_signal={},configuration=self.configuration,status='idle')
@@ -129,9 +133,7 @@ class Store:
             if intent.action in {'entry','roll_entry'}:
                 if state.position_trade_id:
                     raise ReconciliationRequired('Entry fill found while strategy already owns a position')
-                other=db.scalar(select(StrategyTrade.id).where(StrategyTrade.user_id==self.user_id,StrategyTrade.strategy_key==self.key,
-                    StrategyTrade.mode==self.mode,StrategyTrade.status.notin_(['closed','rejected'])).limit(1))
-                if other:raise ReconciliationRequired('Another unresolved strategy trade exists')
+                if db.scalar(self.unresolved_trade()):raise ReconciliationRequired('Another unresolved strategy trade exists')
                 count=db.scalar(select(func.count()).select_from(StrategyTrade).where(StrategyTrade.strategy_run_id==self.run_id,
                     StrategyTrade.trading_date==now.date())) or 0
                 t=StrategyTrade(strategy_run_id=self.run_id,user_id=self.user_id,strategy_key=self.key,strategy_version=self.version,
@@ -202,6 +204,8 @@ class Executor:
             self.store.apply_fill(key,now)
         elif order['status'] in {'REJECTED','CANCELLED'} and filled==0:
             self.store.reject(key,str(order.get('status_message') or order['status']),now)
+            if intent['action'] == 'entry' and 'limit price protection' in str(order.get('status_message')).lower():
+                return
             raise ReconciliationRequired('Broker rejected or cancelled the order; inspect before resuming')
         else:
             self.store.journal.uncertain(key,'Pending or partial broker fill; reconcile, never resubmit')
@@ -272,9 +276,28 @@ class Executor:
                 self.store.event('ENTRY_BLOCKED','pre_submission_guard',{'message':str(exc)},now)
                 return
         else:self.broker.check_exit(intent['contract'],intent['quantity'],now,self.settings)
+        from trading.ema_broker import PaperBroker
+        if isinstance(self.broker, PaperBroker):
+            if self.store.mode != "paper":
+                raise ReconciliationRequired("Paper adapter cannot claim a live order")
+            price = self.broker.consume_quote(intent['contract'], 'BUY' if buying else 'SELL',
+                                              intent['quantity'], now)
+            if not self.store.journal.claim_submission(key, paper_price=price):
+                raise ReconciliationRequired("Paper intent was already claimed")
+            self.store.journal.broker_submitted(key, "paper-" + intent['client_tag'])
+            self.reconcile(key, now)
+            return
         if not self.store.journal.claim_submission(key):raise ReconciliationRequired('Intent was already claimed')
         try:
-            order_id=self.broker.submit(intent['contract'],'BUY' if buying else 'SELL',intent['quantity'],intent['client_tag'],now)
+            from kiteconnect.exceptions import InputException, OrderException
+            try:
+                order_id=self.broker.submit(intent['contract'],'BUY' if buying else 'SELL',intent['quantity'],intent['client_tag'],now)
+            except (InputException, OrderException, EntryBlocked) as exc:
+                if action != 'entry' or not (isinstance(exc, EntryBlocked) or
+                        'higher than the current limit price protection' in str(exc).lower()):
+                    raise
+                self.store.reject(key, str(exc), now)
+                return
             self.store.journal.broker_submitted(key,order_id)
         except BaseException:
             self.store.journal.uncertain(key,'Submission interrupted or acknowledgement lost; reconcile before retry')

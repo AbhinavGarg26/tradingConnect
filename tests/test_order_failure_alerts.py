@@ -101,7 +101,8 @@ def test_profit_lock_expires_old_paper_run_but_does_not_reuse_it():
         yield db
 
     journal = ProfitLockJournal(factory, 1, date(2026, 11, 20), live=False)
-    assert prior.status == 'failed'
+    assert prior.status == 'stopped'
+    assert prior.ended_at is not None
     assert prior.error_message == 'Paper session expired before next scheduled run'
     assert journal.run_id == 89
 

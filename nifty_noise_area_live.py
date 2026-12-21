@@ -126,7 +126,7 @@ def confirmed_order(kite, contract, transaction, quantity, journal, *, sleep_fn=
             kite, variety=kite.VARIETY_REGULAR, exchange="NFO",
             tradingsymbol=contract["tradingsymbol"], transaction_type=transaction,
             quantity=quantity, product=kite.PRODUCT_MIS, order_type=kite.ORDER_TYPE_MARKET,
-            validity=kite.VALIDITY_DAY, tag=TAG)
+            validity=kite.VALIDITY_DAY, tag=getattr(journal, "order_tag", TAG))
     except Exception as exc:
         # A balance/margin rejection is broker evidence that this BUY was not
         # accepted. Transport failures still remain uncertain and reconcile.
@@ -154,25 +154,27 @@ def confirmed_order(kite, contract, transaction, quantity, journal, *, sleep_fn=
 
 
 class Journal:
+    key, version = KEY, VERSION
+    parameters = {"lookback": LOOKBACK, "multiplier": "1"}
+
     def __init__(self, factory, user_id, today, live):
         from trading.strategy_records import StrategyRun, StrategyTrade
         self.factory, self.user_id, self.today = factory, user_id, today
         self.mode = "live" if live else "paper"; self.trade_id = None
         with factory() as db:
             unresolved = db.scalar(select(StrategyTrade.id).where(
-                StrategyTrade.user_id == user_id, StrategyTrade.strategy_key == KEY,
+                StrategyTrade.user_id == user_id, StrategyTrade.strategy_key == self.key,
                 StrategyTrade.status != "closed").limit(1))
             prior = db.scalar(select(StrategyRun.id).where(
-                StrategyRun.user_id == user_id, StrategyRun.strategy_key == KEY,
+                StrategyRun.user_id == user_id, StrategyRun.strategy_key == self.key,
                 StrategyRun.mode == self.mode,
                 StrategyRun.configuration["session_date"].as_string() == str(today)).limit(1))
             if unresolved or prior:
-                raise RuntimeError("Prior run or unresolved noise-area position requires reconciliation")
+                raise RuntimeError("Prior run or unresolved strategy position requires reconciliation")
             now = datetime.now(timezone.utc)
-            run = StrategyRun(user_id=user_id, strategy_key=KEY, strategy_version=VERSION,
+            run = StrategyRun(user_id=user_id, strategy_key=self.key, strategy_version=self.version,
                 mode=self.mode, status="running", started_at=now, heartbeat_at=now,
-                configuration={"session_date": str(today), "lookback": LOOKBACK,
-                               "multiplier": "1", "activation": "explicit_live" if live else "paper"})
+                configuration={"session_date": str(today), **self.parameters, "activation": "explicit_live" if live else "paper"})
             db.add(run); db.flush(); self.run_id = run.id
 
     def event(self, action, **details):
@@ -198,10 +200,10 @@ class Journal:
         from trading.strategy_records import StrategyTrade
         with self.factory() as db:
             existing = list(db.scalars(select(StrategyTrade.id).where(
-                StrategyTrade.user_id == self.user_id, StrategyTrade.strategy_key == KEY,
+                StrategyTrade.user_id == self.user_id, StrategyTrade.strategy_key == self.key,
                 StrategyTrade.mode == self.mode, StrategyTrade.trading_date == self.today)))
             trade = StrategyTrade(strategy_run_id=self.run_id, user_id=self.user_id,
-                strategy_key=KEY, strategy_version=VERSION, mode=self.mode,
+                strategy_key=self.key, strategy_version=self.version, mode=self.mode,
                 trading_date=self.today, trade_number=len(existing) + 1,
                 status="entry_pending", side=signal.action[-2:], option_symbol=contract["tradingsymbol"],
                 option_expiry=contract["expiry"], option_strike=contract["strike"], lot_count=1,
@@ -239,6 +241,7 @@ class Journal:
         with self.factory() as db:
             trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
             if trade.status != "open": raise RuntimeError("Position ownership changed")
+            trade.updated_at = datetime.now(timezone.utc)
             trade.status = "exit_pending"; trade.exit_signal_time = signal.time
             trade.exit_reason = signal.reason; trade.exit_index = signal.index_price
 
@@ -266,7 +269,29 @@ class Journal:
             run.ended_at = run.heartbeat_at = run.updated_at = datetime.now(timezone.utc)
 
 
+def available_noise_option(kite, instruments, atm, spot):
+    """Only consider ATM and its immediate neighbours on the same option chain."""
+    chain = {Decimal(str(i["strike"])): i for i in instruments
+             if i.get("name") == "NIFTY" and i.get("expiry") == atm["expiry"]
+             and i.get("instrument_type") == atm["instrument_type"]}
+    strikes = sorted(chain)
+    center = strikes.index(Decimal(str(atm["strike"])))
+    nearby = strikes[max(0, center - 1):center + 2]
+    occupied = {p["tradingsymbol"] for p in kite.positions()["net"]
+                if p.get("exchange") == "NFO" and int(p["quantity"])}
+    occupied.update(o["tradingsymbol"] for o in kite.orders()
+                    if o.get("exchange") == "NFO"
+                    and o.get("status") not in {"COMPLETE", "REJECTED", "CANCELLED"})
+    for strike in sorted(nearby, key=lambda s: (abs(s - Decimal(str(spot))), s)):
+        if chain[strike]["tradingsymbol"] not in occupied:
+            return chain[strike]
+    return None
+
+
 class Executor:
+    key, stop_tag = KEY, "NIFTYNOISESL"
+    single_lot = False
+
     def __init__(self, kite, instruments, journal, user_id, live):
         self.kite, self.instruments, self.journal = kite, instruments, journal
         self.user_id, self.live, self.position = user_id, live, None
@@ -277,10 +302,22 @@ class Executor:
         # quote request in the same burst as the option-premium quote.
         spot = signal.index_price
         contract = current_atm_option(self.instruments, datetime.now(IST).date(), signal.action[-2:], spot)
+        if self.key == KEY:
+            atm = contract
+            contract = available_noise_option(self.kite, self.instruments, atm, spot)
+            if contract is None:
+                self.journal.event("ENTRY_SKIPPED", reason="nearby_contracts_occupied", atm=atm["tradingsymbol"])
+                engine.reject()
+                return False
+            if contract != atm:
+                self.journal.event("CONTRACT_SELECTED", reason="atm_occupied",
+                                   atm=atm["tradingsymbol"], selected=contract["tradingsymbol"])
         lot_size = int(contract.get("lot_size") or 0)
         if lot_size < 1: raise RuntimeError("Invalid option lot size")
-        assert_no_contract_orders(self.kite, contract)
-        if contract_quantity(self.kite, contract) != 0: raise RuntimeError("Selected option contract is occupied")
+        if self.key != KEY and (self.live or not self.single_lot):
+            assert_no_contract_orders(self.kite, contract)
+            if contract_quantity(self.kite, contract):
+                raise RuntimeError("Selected option contract is occupied")
         premium = fresh_price(self.kite, "NFO:" + contract["tradingsymbol"], datetime.now(IST))
         limits = None
         if self.live:
@@ -288,15 +325,30 @@ class Executor:
             # Validate the common live-entry guards before reading balance or
             # calculating a multi-lot order.  The final call below validates
             # the selected total quantity against the same allocation.
-            limits = check_new_entry(self.user_id, KEY, datetime.now(IST).date(), premium, lot_size)
+            limits = check_new_entry(self.user_id, self.key, datetime.now(IST).date(), premium, lot_size)
             quantity = allocated_quantity(contract, premium, limits, available_entry_funds(self.kite))
+            if self.single_lot and quantity:
+                quantity = lot_size
             if not quantity:
                 log.info("Noise Area entry skipped: insufficient allocation or available funds for one lot")
                 engine.reject()
                 return False
-            limits = check_new_entry(self.user_id, KEY, datetime.now(IST).date(), premium, quantity)
+            limits = check_new_entry(self.user_id, self.key, datetime.now(IST).date(), premium, quantity)
         else:
             quantity = lot_size
+        if self.live and self.key == KEY:
+            # Recheck after quote, funds and risk checks, before reserving a buy.
+            try:
+                assert_no_contract_orders(self.kite, contract)
+                occupied = any(p.get("exchange") == "NFO"
+                               and p.get("tradingsymbol") == contract["tradingsymbol"]
+                               and int(p["quantity"]) for p in self.kite.positions()["net"])
+            except UncertainOrder:
+                occupied = True
+            if occupied:
+                self.journal.event("ENTRY_SKIPPED", reason="contract_became_occupied")
+                engine.reject()
+                return False
         self.journal.reserve_entry(signal, contract, quantity)
         order_id = None
         if self.live:
@@ -322,7 +374,7 @@ class Executor:
                         tradingsymbol=contract["tradingsymbol"], transaction_type=self.kite.TRANSACTION_TYPE_SELL,
                         quantity=quantity, product=self.kite.PRODUCT_MIS, order_type=self.kite.ORDER_TYPE_SL,
                         trigger_price=float(trigger), price=float(price), validity=self.kite.VALIDITY_DAY,
-                        tag="NIFTYNOISESL")
+                        tag=self.stop_tag)
                 try:
                     protection = submit_stop(limit)
                 except Exception as exc:
@@ -363,6 +415,22 @@ class Executor:
         return True
 
     def exit(self, signal, engine):
+        if not self.live or not isinstance(self.journal, Journal):
+            return self._exit_owned(signal, engine)
+        from trading.trade_execution_lock import trade_execution_lock
+        from trading.strategy_records import StrategyTrade
+        with trade_execution_lock(self.journal.trade_id) as acquired:
+            if not acquired:
+                raise UncertainOrder("Guardian owns exit; verify completion")
+            with self.journal.factory() as db:
+                if db.get(StrategyTrade, self.journal.trade_id).status == "closed":
+                    self.position = None
+                    self.journal.trade_id = None
+                    engine.confirm_exit()
+                    return
+            return self._exit_owned(signal, engine)
+
+    def _exit_owned(self, signal, engine):
         if not self.position: raise RuntimeError("No owned strategy position")
         contract = self.position["contract"]; quantity = self.position["quantity"]
         self.journal.exit_intent(signal)
@@ -387,7 +455,7 @@ def run_session(kite, user_id, factory, *, live=False, poll_seconds=3, now_fn=No
     history, previous_close = load_history(factory, today)
     engine = NoiseAreaMomentum(history, previous_close)
     journal = Journal(factory, user_id, today, live)
-    executor = Executor(kite, kite.instruments("NFO"), journal, user_id, live)
+    executor = Executor(kite, [row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"], journal, user_id, live)
     feed = MinuteFeed(kite, factory=factory); last = None
     try:
         while True:

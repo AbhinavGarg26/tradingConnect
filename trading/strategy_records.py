@@ -194,6 +194,23 @@ class StrategyRecorder:
             ))
         return self.trade_id
 
+    def entry_rejected(self, order_id, message):
+        now = datetime.now(timezone.utc)
+        with get_db() as db:
+            trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
+            if (trade.status != "entry_pending" or trade.strategy_run_id != self.run_id
+                    or trade.entry_order_id not in (None, str(order_id)) or trade.entry_confirmed_at
+                    or trade.entry_premium is not None or trade.protection_order_id or trade.exit_order_id):
+                raise RuntimeError("Breakout entry ownership changed, verify broker fills")
+            trade.entry_order_id = str(order_id)
+            trade.status = "rejected"
+            trade.error_message = str(message)[:2000]
+            trade.updated_at = now
+            db.add(StrategyEvent(strategy_run_id=self.run_id, strategy_trade_id=trade.id,
+                occurred_at=now, action="ENTRY_REJECTED", reason="broker_zero_fill",
+                details={"order_id": str(order_id), "filled_quantity": 0}))
+        self.trade_id = None
+
     def entry_filled(self, order_id, premium):
         with get_db() as db:
             trade = db.get(StrategyTrade, self.trade_id)

@@ -291,3 +291,4 @@ def sync_timeframe_snapshots(kite, db, symbol, token, interval: str, db_timefram
 
     db.commit()
     logger.info(f"[{db_timeframe_label}] Upserted {upserted_count} completed candles.")
+    return upserted_count

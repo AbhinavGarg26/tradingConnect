@@ -1,0 +1,18 @@
+[Unit]
+Description=NIFTY Opening Ride 15 runner (PAPER default)
+Wants=network-online.target
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/tradingConnect
+EnvironmentFile=/home/ubuntu/tradingConnect/deploy/ema-strategies.env
+ExecStart=/home/ubuntu/tradingConnect/.venv/bin/python /home/ubuntu/tradingConnect/nifty_opening_ride_live.py --user-id ${EMA_USER_ID}
+Restart=no
+RuntimeMaxSec=7h
+TimeoutStopSec=30
+KillSignal=SIGINT
+StandardOutput=journal
+StandardError=journal

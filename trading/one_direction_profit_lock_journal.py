@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
-from sqlalchemy import select
+from sqlalchemy import select, update, text
 
 from trading.strategy_records import StrategyEvent, StrategyRun, StrategyTrade
 
@@ -82,6 +82,19 @@ class ProfitLockJournal:
                 occurred_at=occurred_at or datetime.now(timezone.utc), action=action,
                 reason=reason, details={k: str(v) for k, v in (details or {}).items()},
             ))
+
+    def heartbeat(self):
+        """Refresh only this active session, without rewriting gate or trade state."""
+        with self.factory() as db:
+            if db.get_bind().dialect.name == "postgresql":
+                db.execute(text("SET LOCAL lock_timeout = '250ms'"))
+                db.execute(text("SET LOCAL statement_timeout = '1s'"))
+            now = datetime.now(timezone.utc)
+            db.execute(update(StrategyRun).where(
+                StrategyRun.id == self.run_id, StrategyRun.user_id == self.user_id,
+                StrategyRun.strategy_key == KEY, StrategyRun.mode == self.mode,
+                StrategyRun.status == "running",
+            ).values(heartbeat_at=now, updated_at=now))
 
     def save_state(self, gate_state, runtime=None):
         now = datetime.now(timezone.utc)

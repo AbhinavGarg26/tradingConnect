@@ -71,6 +71,15 @@ class GrowwMarketExitExecutor(GrowwRecoveryGttExecutor):
     def remove_missing(self, active_keys: set[str]) -> None:
         self._submitted.intersection_update(active_keys)
 
+    def segment_orders(self, segment):
+        orders = []
+        for page in range(501):
+            rows = self._get('/order/list', {'segment': segment, 'page': page, 'page_size': 100})['order_list']
+            orders.extend(rows)
+            if len(rows) < 100:
+                return orders
+        raise RuntimeError('Incomplete Groww exit order history')
+
     @_serialized_exit
     def exit_position(self, position: dict, reason: str) -> str | None:
         key = self._position_key(position)
@@ -80,14 +89,7 @@ class GrowwMarketExitExecutor(GrowwRecoveryGttExecutor):
         if key in self._submitted:
             return None
 
-        orders = []
-        for page in range(501):
-            rows = self._get('/order/list', {'segment': segment, 'page': page, 'page_size': 100})['order_list']
-            orders.extend(rows)
-            if len(rows) < 100:
-                break
-        else:
-            raise RuntimeError('Incomplete Groww exit order history')
+        orders = self.segment_orders(segment)
         conflicts = [
             order for order in orders
             if str(order.get("trading_symbol", "")).upper() == symbol.upper()
@@ -199,10 +201,11 @@ class GrowwPositionRiskMonitor:
             orders_by_segment: dict[str, list[dict]] = {}
             for segment in ("CASH", "FNO"):
                 payload = self._executor._get("/positions/user", {"segment": segment})
-                positions.extend(payload.get("positions", []))
-                orders_by_segment[segment] = self._executor._get(
-                    "/order/list", {"segment": segment, "page": 0, "page_size": 100}
-                ).get("order_list", [])
+                rows = [dict(row, segment=segment) for row in payload["positions"]
+                        if int(row.get("quantity") or row.get("net_quantity") or 0)]
+                positions.extend(rows)
+                if rows:
+                    orders_by_segment[segment] = self._executor.segment_orders(segment)
 
             open_rows = [
                 row for row in positions
@@ -248,6 +251,12 @@ class GrowwPositionRiskMonitor:
                     orders_by_segment.get(str(row.get("segment") or "FNO").upper(), []),
                     row,
                 )
+                if entry is None and not overnight:
+                    # Fills can lag a position update. Re-read the ledger once,
+                    # never infer a hard stop from the broker's day net price.
+                    segment = position["segment"]
+                    orders_by_segment[segment] = self._executor.segment_orders(segment)
+                    entry = execution_entry_price(orders_by_segment[segment], row)
                 if entry is None and overnight:
                     entry = carried_entry_price(row)
                 if entry is None:

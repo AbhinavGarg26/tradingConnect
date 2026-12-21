@@ -1,0 +1,11 @@
+[Unit]
+Description=Start NIFTY Opening Ride 15 at 09:12 IST
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:12:00 Asia/Kolkata
+AccuracySec=1s
+Persistent=false
+Unit=nifty-opening-ride.service
+
+[Install]
+WantedBy=timers.target

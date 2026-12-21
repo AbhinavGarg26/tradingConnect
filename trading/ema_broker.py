@@ -106,32 +106,33 @@ class KiteBroker(Quotes):
 class PaperBroker(Quotes):
     """Reads quotes, but NEVER calls a broker order endpoint. Receipts survive restarts."""
     def check_entry(self,c,quantity,now,settings):
-        self.premium(c,quantity,True,now,settings)
+        price=self.premium(c,quantity,True,now,settings)
         with self.store.factory() as db:
             occupied=db.scalar(select(StrategyTrade.id).where(StrategyTrade.user_id==self.store.user_id,
                 StrategyTrade.mode=='paper',StrategyTrade.option_symbol==c['tradingsymbol'],
-                StrategyTrade.status.notin_(['closed','rejected'])).limit(1))
+                StrategyTrade.status.notin_(['closed','rejected','invalidated'])).limit(1))
             if occupied:raise ReconciliationRequired('Paper contract is already owned by a strategy')
+
+        self._validated=(c.copy(),"BUY",quantity,now,price)
 
     def check_exit(self,c,quantity,now,settings):
         position=self.store.position()
         if not position or position['symbol']!=c['tradingsymbol'] or position['quantity']!=quantity:
             raise ReconciliationRequired('Paper exit does not match its owned lot')
-        self.premium(c,quantity,False,now,settings)
+        price=self.premium(c,quantity,False,now,settings)
+        self._validated=(c.copy(),"SELL",quantity,now,price)
 
     def verify_owned(self,position):pass
 
-    def submit(self,c,side,quantity,tag,now):
-        from strategies.nifty_daily_ema_monthly import Settings
-        price=self.premium(c,quantity,side=='BUY',now,Settings(Decimal('30000')))
-        with self.store.factory() as db:
-            row=db.scalar(select(StrategyOrderIntent).where(StrategyOrderIntent.user_id==self.store.user_id,
-                StrategyOrderIntent.mode=='paper',StrategyOrderIntent.client_tag==tag).with_for_update())
-            if row is None or row.status!='submitting':raise ReconciliationRequired('Paper receipt requires a claimed intent')
-            if not row.broker_order_id:
-                row.broker_order_id='paper-'+tag
-                row.filled_quantity=quantity;row.average_price=price;row.updated_at=now
-            return row.broker_order_id
+    def consume_quote(self, c, side, quantity, now):
+        receipt = getattr(self, '_validated', None)
+        self._validated = None
+        if not receipt or receipt[:4] != (c, side, quantity, now):
+            raise ReconciliationRequired('Missing matching paper execution quote')
+        return receipt[4]
+
+    def submit(self, *args, **kwargs):
+        raise ReconciliationRequired("Paper fills must be committed with their claim")
 
     def orders(self):
         with self.store.factory() as db:

@@ -177,11 +177,12 @@ def hydrate_missing_analysis_snapshots(kite, db: Session, symbol: str, token: in
     for label in due:
         interval = ANALYSIS_TIMEFRAMES[label][0]
         try:
-            sync_timeframe_snapshots(
+            written = sync_timeframe_snapshots(
                 kite, db, symbol, token,
                 interval=interval, db_timeframe_label=label,
             )
-            log.info("Hydrated %s %s analysis candles", symbol, label)
+            if written:
+                log.info("Hydrated %s %s analysis candles", symbol, label)
         except Exception as exc:
             log.warning("%s %s analysis hydration failed: %s", symbol, label, exc)
 
@@ -307,59 +308,43 @@ def get_active_watchlist(db: Session) -> list[dict]:
 
 
 def ensure_catalog_instrument(kite, db: Session, tracker: dict) -> Optional[int]:
-    """Create and link an authoritative Kite instrument for an unlinked tracker."""
-    if tracker.get("instrument_id"):
-        return int(tracker["instrument_id"])
-
+    """Resolve by the exact exchange master token, including already linked trackers."""
     symbol = str(tracker["symbol"]).upper()
     exchange = str(tracker.get("exchange") or "NSE").upper()
     master_key = (exchange, datetime.now(IST).date())
     if master_key not in _instrument_master_cache:
         _instrument_master_cache[master_key] = kite.instruments(exchange)
-    matches = [
-        row for row in _instrument_master_cache[master_key]
-        if str(row.get("tradingsymbol", "")).upper() == symbol
-           and str(row.get("exchange", "")).upper() == exchange
-    ]
-    if not matches:
-        log.warning("Kite instrument master has no exact match for %s:%s", exchange, symbol)
+    matches = [row for row in _instrument_master_cache[master_key]
+               if str(row.get("tradingsymbol", "")).upper() == symbol
+               and str(row.get("exchange", "")).upper() == exchange]
+    if len(matches) != 1:
+        log.warning("No unique Kite instrument for %s:%s", exchange, symbol)
         return None
 
     values = catalog_values(matches[0])
-    existing_id = db.execute(text("""
-        SELECT id FROM instruments
-        WHERE UPPER(symbol) = :symbol AND exchange = :exchange
-        ORDER BY is_active DESC, id ASC LIMIT 1
-    """), {"symbol": symbol, "exchange": exchange}).scalar()
-
-    if existing_id:
-        instrument_id = db.execute(text("""
-            UPDATE instruments SET
-                segment = :segment, instrument_type = :instrument_type,
-                instrument_token = :instrument_token, lot_size = :lot_size,
-                tick_size = :tick_size, expiry_date = :expiry_date,
-                strike_price = :strike_price, is_active = TRUE, updated_at = NOW()
-            WHERE id = :id RETURNING id
-        """), {**values, "id": existing_id}).scalar_one()
-    else:
+    instrument_id = db.execute(text("""
+        SELECT id FROM instruments WHERE instrument_token = :instrument_token
+        AND UPPER(symbol) = :symbol AND exchange = :exchange AND is_active
+    """), values).scalar()
+    if instrument_id is None:
+        # Never overwrite an unrelated symbol that reused this token.
         instrument_id = db.execute(text("""
             INSERT INTO instruments (
                 symbol, exchange, segment, instrument_type, instrument_token,
-                lot_size, tick_size, expiry_date, strike_price, is_active,
-                created_at, updated_at
+                lot_size, tick_size, expiry_date, strike_price, is_active, created_at, updated_at
             ) VALUES (
                 :symbol, :exchange, :segment, :instrument_type, :instrument_token,
-                :lot_size, :tick_size, :expiry_date, :strike_price, TRUE,
-                NOW(), NOW()
+                :lot_size, :tick_size, :expiry_date, :strike_price, TRUE, NOW(), NOW()
             )
-            ON CONFLICT (instrument_token) DO UPDATE SET
-                symbol = EXCLUDED.symbol, exchange = EXCLUDED.exchange,
-                segment = EXCLUDED.segment, instrument_type = EXCLUDED.instrument_type,
-                lot_size = EXCLUDED.lot_size, tick_size = EXCLUDED.tick_size,
-                expiry_date = EXCLUDED.expiry_date, strike_price = EXCLUDED.strike_price,
-                is_active = TRUE, updated_at = NOW()
+            ON CONFLICT (instrument_token) DO UPDATE SET is_active = TRUE, updated_at = NOW()
+            WHERE UPPER(instruments.symbol) = EXCLUDED.symbol AND instruments.exchange = EXCLUDED.exchange
             RETURNING id
-        """), values).scalar_one()
+        """), values).scalar()
+        if instrument_id is None:
+            log.error("Conflicting instrument token for %s:%s", exchange, symbol)
+            return None
+    elif instrument_id == tracker.get("instrument_id"):
+        return instrument_id
 
     db.execute(text("""
         UPDATE instrument_watchlists

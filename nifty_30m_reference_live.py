@@ -59,7 +59,7 @@ def run_session(kite,user_id,*,live,poll_seconds=3,monitor=None,now_fn=None,slee
     from trading.reference_live_records import ReferenceRecorder
     now_fn=now_fn or (lambda:datetime.now(IST));sleep_fn=sleep_fn or time.sleep
     today=now_fn().date()
-    instruments=kite.instruments('NFO')
+    instruments=[row for row in kite.instruments('NFO') if row.get("name") == "NIFTY"]
     if live and any(o.get('tag')==TAG and o.get('status') not in FINAL for o in kite.orders()):
         raise RuntimeError('Unresolved V3 broker order; reconcile before startup')
     engine=configured_engine(preset)

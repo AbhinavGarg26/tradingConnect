@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh equity research data after market close
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 15:31:00 Asia/Kolkata
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

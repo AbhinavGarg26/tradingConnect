@@ -121,6 +121,7 @@ class MarketExitExecutor:
                     self._submitted_at.pop(position_key, None)
                 elif (
                     owned
+                    and owned.get("status") not in TERMINAL_STATUSES
                     and force_market
                     and self._submitted_order_types.get(position_key) == self.kite.ORDER_TYPE_LIMIT
                 ):

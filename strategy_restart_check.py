@@ -32,7 +32,8 @@ def main():
                 StrategyExecutionState.strategy_key==key,StrategyExecutionState.mode==args.mode))
             pending=list(db.scalars(select(StrategyOrderIntent).where(StrategyOrderIntent.user_id==args.user_id,
                 StrategyOrderIntent.strategy_key==key,StrategyOrderIntent.mode==args.mode,
-                StrategyOrderIntent.status.in_(['submitting','submitted','uncertain']))))
+                StrategyOrderIntent.status.in_(['submitting','submitted','uncertain','filled']),
+                StrategyOrderIntent.applied_at.is_(None))))
             report['strategies'][key]={'checkpoint_present':state is not None,
                 'status':state.status if state else 'not_initialized','position_trade_id':state.position_trade_id if state else None,
                 'unresolved_intents':[{'id':r.id,'status':r.status,'broker_order_id':r.broker_order_id,'client_tag':r.client_tag} for r in pending],
@@ -40,7 +41,8 @@ def main():
         from trading.strategy_records import StrategyRun,StrategyTrade
         for key in ('nifty_15m_breakout','nifty_30m_reference','fixed_profit_filtered'):
             unresolved=list(db.scalars(select(StrategyTrade).where(StrategyTrade.user_id==args.user_id,
-                StrategyTrade.strategy_key==key,StrategyTrade.mode==args.mode,StrategyTrade.status!='closed')))
+                StrategyTrade.strategy_key==key,StrategyTrade.mode==args.mode,
+                StrategyTrade.status.notin_(['closed','rejected','invalidated'] if args.mode=='paper' else ['closed','rejected']))))
             run=db.scalar(select(StrategyRun).where(StrategyRun.user_id==args.user_id,
                 StrategyRun.strategy_key==key,StrategyRun.mode==args.mode).order_by(StrategyRun.started_at.desc()).limit(1))
             report['strategies'][key]={'mode':args.mode,'latest_run_status':run.status if run else 'not_initialized',

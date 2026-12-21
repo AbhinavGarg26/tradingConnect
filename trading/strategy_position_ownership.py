@@ -19,6 +19,12 @@ def active_strategy_symbols(db, user_id: int) -> set[str]:
          WHERE user_id = :user_id
            AND mode = 'live'
            AND status IN ('entry_pending', 'open', 'exit_pending', 'reconcile')
+        UNION
+        SELECT contract->>'tradingsymbol'
+          FROM strategy_order_intents
+         WHERE user_id = :user_id AND mode = 'live'
+           AND (status IN ('reserved', 'submitting', 'submitted', 'uncertain')
+                OR (status = 'filled' AND applied_at IS NULL))
     """), {"user_id": user_id})
     try:
         return {str(row[0]).strip().upper() for row in rows if row[0]}

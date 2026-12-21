@@ -98,8 +98,22 @@ def finish_exit(trade_id, order_id, premium, reason, quote=None):
         ))
 
 
+def read_broker(read, *args):
+    from requests.exceptions import ConnectionError, Timeout
+    from kiteconnect.exceptions import NetworkException
+    try:
+        return read(*args)
+    except (ConnectionError, Timeout, NetworkException):
+        time.sleep(0.3)
+        return read(*args)
+
+
+def utc_stamp(stamp):
+    return stamp.replace(tzinfo=timezone.utc) if stamp.tzinfo is None else stamp
+
+
 def order_last(kite, order_id):
-    history = kite.order_history(order_id)
+    history = read_broker(kite.order_history, order_id)
     if not history:
         raise RuntimeError(f"No broker history for order {order_id}")
     return history[-1]
@@ -127,11 +141,24 @@ def cancel_protection(kite, trade):
 
 
 def emergency_exit(kite, trade, reason, quote=None, *, recover_pending=False):
-    if getattr(trade, 'strategy_key', None) in {'nifty_30m_reference', 'one_direction_profit_lock'}:
+    if getattr(trade, 'strategy_key', None) in {'nifty_30m_reference', 'one_direction_profit_lock', 'groww_orb', 'nifty_noise_area', 'nifty_15m_breakout'}:
         from trading.trade_execution_lock import trade_execution_lock
         with trade_execution_lock(trade.id) as acquired:
             if not acquired:
                 return
+            if trade.strategy_key == "one_direction_profit_lock" and reason == "protection_unavailable":
+                # The runner may have replaced a rejected stop while this cycle waited.
+                with get_db() as db:
+                    current = db.get(StrategyTrade, trade.id)
+                    if current.status != "open" or current.protection_order_id != trade.protection_order_id:
+                        return
+                if trade.protection_order_id:
+                    try:
+                        latest = order_last(kite, trade.protection_order_id)
+                        if latest.get("status") in {"TRIGGER PENDING", "OPEN"}:
+                            return
+                    except Exception:
+                        log.warning("Unable to recheck stop for trade %s", trade.id)
             return _emergency_exit_owned(kite,trade,reason,quote,recover_pending=recover_pending)
     return _emergency_exit_owned(kite,trade,reason,quote,recover_pending=recover_pending)
 
@@ -186,18 +213,19 @@ def recover_pending_trade(kite, trade):
     now = datetime.now(timezone.utc)
     if trade.status == "entry_pending":
         if not trade.entry_order_id:
-            if now - trade.updated_at > timedelta(seconds=30):
+            if now - utc_stamp(trade.updated_at) > timedelta(seconds=30):
                 mark_reconcile(trade.id, "Entry order ID missing; inspect broker positions")
             return
         order = order_last(kite, trade.entry_order_id)
         if order["status"] == "COMPLETE" and int(order.get("filled_quantity") or 0) == trade.quantity:
             with get_db() as db:
                 row = db.get(StrategyTrade, trade.id, with_for_update=True)
-                if row.status == "entry_pending":
-                    row.entry_premium = Decimal(str(order["average_price"]))
-                    row.entry_confirmed_at = now
-                    row.status = "open"
-                    row.updated_at = now
+                if row.status != "entry_pending":
+                    return
+                row.entry_premium = Decimal(str(order["average_price"]))
+                row.entry_confirmed_at = now
+                row.status = "open"
+                row.updated_at = now
             # No broker stop can be assumed after a crash in the entry path.
             with get_db() as db:
                 recovered = db.get(StrategyTrade, trade.id)
@@ -216,11 +244,14 @@ def recover_pending_trade(kite, trade):
                         trade.exit_reason or "recovered_exit")
             return
         if order["status"] not in {"REJECTED", "CANCELLED"}:
-            if now - trade.updated_at > timedelta(seconds=30):
+            if now - utc_stamp(trade.updated_at) > timedelta(seconds=30):
                 heartbeat(trade.user_id, trade.strategy_key, "degraded",
                           f"Exit order {trade.exit_order_id} still pending; verify broker")
             return  # A pending broker sell must never be duplicated.
-    if now - trade.updated_at < timedelta(seconds=60):
+    if now - utc_stamp(trade.updated_at) < timedelta(seconds=60):
+        return
+    if not trade.exit_order_id or int(order.get("filled_quantity") or 0):
+        mark_reconcile(trade.id, "Missing exit acknowledgement or partial fill; check broker before retry")
         return
     emergency_exit(kite, trade, "stale_exit_pending", recover_pending=True)
 
@@ -242,7 +273,7 @@ def monitor_cycle(kite, user_id):
                      for t in monitored if t.status == "open"]
         db.expunge_all()
     try:
-        quotes = kite.quote([f"NFO:{symbol}" for _, _, symbol in snapshots]) if snapshots else {}
+        quotes = read_broker(kite.quote, [f"NFO:{symbol}" for _, _, symbol in snapshots]) if snapshots else {}
     except Exception:
         log.exception("Option quotes unavailable; evaluating emergency policy")
         quotes = {}
@@ -272,7 +303,7 @@ def monitor_cycle(kite, user_id):
                     raise RuntimeError(f"Broker stop order {order['status']}")
             elif setting.stop_mode == "broker_stop_limit":
                 # Allow the primary runner a short interval to record protection.
-                if trade.entry_confirmed_at and datetime.now(timezone.utc) - trade.entry_confirmed_at < timedelta(seconds=10):
+                if trade.entry_confirmed_at and datetime.now(timezone.utc) - utc_stamp(trade.entry_confirmed_at) < timedelta(seconds=10):
                     continue
                 raise RuntimeError("Broker stop order missing")
 
@@ -339,7 +370,7 @@ def main():
     while datetime.now(ist).date() == started and datetime.now(ist).time() < clock_time(15, 45):
         try:
             kite, user_id = fetch_user_token(log)
-            kite.profile()
+            read_broker(kite.profile)
             monitor_cycle(kite, user_id)
         except SystemExit as exc:
             if exc.code != 1:

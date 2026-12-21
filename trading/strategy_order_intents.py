@@ -147,7 +147,7 @@ class IntentJournal:
             result=snapshot(row)
         return result  # context commits BEFORE caller can submit to broker
 
-    def claim_submission(self,key):
+    def claim_submission(self,key,*,paper_price=None):
         with self.session_factory() as db:
             target=db.scalar(select(StrategyOrderIntent).where(StrategyOrderIntent.idempotency_key==key))
             if target is None: raise RuntimeError('Reserve and commit the intent before submission')
@@ -161,8 +161,14 @@ class IntentJournal:
                 StrategyOrderIntent.status.in_(['submitting','submitted','uncertain'])).limit(1))
             if unresolved is not None:
                 raise RuntimeError('Another strategy order is unresolved; reconcile before any new submission')
+            values = dict(status="submitting", updated_at=datetime.now(timezone.utc))
+            if paper_price is not None:
+                if target.mode != "paper" or not paper_price.is_finite() or paper_price <= 0:
+                    raise ValueError("A synthetic receipt requires a paper intent and valid premium")
+                values.update(broker_order_id="paper-" + target.client_tag,
+                              filled_quantity=target.quantity, average_price=paper_price)
             result=db.execute(update(StrategyOrderIntent).where(StrategyOrderIntent.idempotency_key==key,
-                StrategyOrderIntent.status=='reserved').values(status='submitting',updated_at=datetime.now(timezone.utc)))
+                StrategyOrderIntent.status=='reserved').values(**values))
             claimed=result.rowcount==1
         return claimed  # committed; a restarted process cannot claim it twice
 

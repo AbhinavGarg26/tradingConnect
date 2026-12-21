@@ -181,6 +181,14 @@ class GrowwRecoveryGttExecutor:
         return payload["payload"]
 
     def _get(self, path: str, params: dict) -> dict:
+        try:
+            return self._get_once(path, params)
+        except OSError:
+            # Only repeat read requests. HTTP failures and shared cooldowns propagate.
+            time.sleep(0.3)
+            return self._get_once(path, params)
+
+    def _get_once(self, path: str, params: dict) -> dict:
         _groww_request_allowed()
         request = Request(f"{self.BASE_URL}{path}?{urlencode(params)}")
         request.add_header("Authorization", f"Bearer {self.access_token}")

@@ -49,7 +49,7 @@ def run_session(kite,user_id,*,live=False,state_dir='outputs/fixed-profit-runtim
     try:
         if any(o.get('tag')==TAG for o in kite.orders()):
             raise RuntimeError('Fixed-profit broker order already exists today; reconcile before restart')
-        instruments=kite.instruments('NFO')
+        instruments=[row for row in kite.instruments('NFO') if row.get("name") == "NIFTY"]
         session=FilteredSession()
         executor=FixedProfitExecutor(kite,instruments,journal,live=live,now_fn=now_fn)
         last=None

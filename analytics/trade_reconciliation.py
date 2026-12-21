@@ -528,10 +528,13 @@ def reconcile_broker_day_pnl(
     """
     repaired: set[str] = set()
     day_key = day_start.strftime("%Y%m%d")
+    # The journal groups by symbol, while Kite splits MIS and NRML.
+    groups = {}
     for position in day_positions:
         symbol = str(position.get("tradingsymbol") or "")
-        if not symbol:
-            continue
+        if symbol:
+            groups.setdefault(symbol, []).append(position)
+    for symbol, products in groups.items():
         adjustment_key = f"kite-day-adjustment:{day_key}:{symbol}"
         existing_id = db.execute(text("""
             SELECT id FROM market_trades
@@ -549,34 +552,20 @@ def reconcile_broker_day_pnl(
             repaired.add(_extract_root_symbol(symbol))
             logger.warning("[%s] Removed legacy synthetic broker-day adjustment", symbol)
 
-        # Preserve an explicit zero in Kite's day fields.  Falling back via
-        # ``or`` incorrectly substituted carry-over totals for a zero day buy.
-        buy_quantity = float(
-            position["day_buy_quantity"]
-            if position.get("day_buy_quantity") is not None
-            else position.get("buy_quantity") or 0
-        )
-        sell_quantity = float(
-            position["day_sell_quantity"]
-            if position.get("day_sell_quantity") is not None
-            else position.get("sell_quantity") or 0
-        )
-        buy_value = float(
-            position["day_buy_value"]
-            if position.get("day_buy_value") is not None
-            else position.get("buy_value") or 0
-        )
-        sell_value = float(
-            position["day_sell_value"]
-            if position.get("day_sell_value") is not None
-            else position.get("sell_value") or 0
-        )
-        if int(position.get("quantity") or 0) != 0:
-            continue
-        if buy_quantity <= 0 or sell_quantity <= 0 or buy_quantity != sell_quantity:
-            continue
+        # Only compare if each contributing product is flat and round-tripped.
+        # Preserve explicit zero day quantities on carry-over closures.
+        def day_value(row, field):
+            value = row.get("day_" + field)
+            return float(row.get(field) or 0) if value is None else float(value)
 
-        broker_pnl = round(sell_value - buy_value, 2)
+        if any(int(p.get("quantity") or 0) or
+               day_value(p, "buy_quantity") != day_value(p, "sell_quantity")
+               for p in products):
+            continue
+        if not any(day_value(p, "buy_quantity") > 0 for p in products):
+            continue
+        broker_pnl = round(sum(day_value(p, "sell_value") - day_value(p, "buy_value")
+                               for p in products), 2)
         journal_gross = db.execute(text("""
             SELECT COALESCE(SUM(realized_pnl), 0)
             FROM market_trades

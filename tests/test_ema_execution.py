@@ -197,6 +197,20 @@ class ExecutionRecoveryTests(unittest.TestCase):
         self.assertIsNone(self.store.position())
         self.assertEqual(['BUY','SELL'],[o['transaction_type'] for o in self.broker.sent])
 
+    def test_invalidated_paper_trade_does_not_block_bearish_fill_or_restart(self):
+        self.config={'kind':'bearish_puts','side':'PE','fast':9,'slow':21}
+        self.make_worker()
+        self.worker.step(signal(self.now,enter=True),self.now)
+        with self.factory() as db:
+            db.scalar(select(StrategyTrade)).status='invalidated'
+            db.delete(db.scalar(select(StrategyExecutionState)))
+        self.make_worker()
+        later=self.now+timedelta(minutes=15)
+        self.worker.step(signal(later,enter=True),later)
+        self.executor.recover(later)
+        self.assertEqual(['invalidated','open'], [r[1] for r in self.trades()])
+        self.assertEqual('PE',self.store.position()['side'])
+
     def test_paper_receipt_survives_crash_without_calling_broker_order_api(self):
         from unittest.mock import Mock
         from trading.ema_broker import PaperBroker

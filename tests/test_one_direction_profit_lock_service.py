@@ -43,3 +43,30 @@ def test_live_order_accepts_strategy_specific_broker_tag():
                side_effect=lambda _kite, **kwargs: setattr(kite, "sent", kwargs) or "1"):
         confirm_market_order(kite, contract, "BUY", 25, Mock(), tag="ODPROFITV21")
     assert kite.sent["tag"] == "ODPROFITV21"
+
+
+@pytest.mark.parametrize("live",[True,False])
+def test_idle_heartbeat_does_not_trade_or_poll_kite(live):
+    from datetime import datetime,timedelta
+    from unittest.mock import Mock,patch
+    import one_direction_profit_lock_service as service
+    start=datetime(2026,12,22,9,14,tzinfo=service.IST)
+    elapsed=[0]
+    def now():
+        return start+timedelta(seconds=elapsed[0]) if elapsed[0]<125 else start.replace(hour=15,minute=21)
+    def sleep(t):elapsed[0]+=t
+    kite=Mock()
+    kite.instruments.return_value=[]
+    journal=Mock(restored_state=None,restored_runtime=None)
+    executor=Mock(position=None)
+    with patch('trading.one_direction_profit_lock_journal.ProfitLockJournal',return_value=journal), \
+         patch('trading.one_direction_profit_lock_execution.ProfitLockExecutor',return_value=executor), \
+         patch.object(service,'completed_trend_snapshot',return_value=None), \
+         patch.object(service,'time',Mock(monotonic=lambda:elapsed[0])):
+        service.run(kite,1,live=live,now_fn=now,sleep_fn=sleep)
+    assert journal.heartbeat.call_count==4
+    journal.save_state.assert_not_called()
+    journal.finish.assert_called_once_with("completed")
+    assert len(kite.mock_calls)==1
+    kite.instruments.assert_called_once_with("NFO")
+    executor.enter.assert_not_called()
