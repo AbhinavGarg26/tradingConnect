@@ -150,8 +150,8 @@ def confirm(kite, contract, transaction, quantity, journal, *, exit_order=False)
     raise RuntimeError("Broker order unconfirmed; reconcile manually")
 
 def install_stop(kite, contract, quantity, premium, limits, journal):
-    from trading.strategy_risk import stop_limit_prices
-    trigger,limit=stop_limit_prices(premium,limits.risk_per_trade,quantity,Decimal(str(contract["tick_size"])),limits.stop_limit_buffer_pct)
+    from trading.entry_protection import protective_prices
+    trigger, limit = protective_prices(contract, premium, quantity, limits)
     order=kite.place_order(variety=kite.VARIETY_REGULAR,exchange="NFO",tradingsymbol=contract["tradingsymbol"],transaction_type=kite.TRANSACTION_TYPE_SELL,quantity=quantity,product=kite.PRODUCT_MIS,order_type=kite.ORDER_TYPE_SL,trigger_price=float(trigger),price=float(limit),validity=kite.VALIDITY_DAY,tag="GROWWORBSTOP")
     journal.protect(order,trigger,limit)
     for _ in range(10):
@@ -258,8 +258,18 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                     )
                     contract=available_atm_option(instruments,today,signal["side"],spot,unavailable)
                     quantity=int(contract["lot_size"])
-                    from trading.strategy_risk import check_new_entry
-                    estimate=quote(kite,"NFO:"+contract["tradingsymbol"]); limits=check_new_entry(user_id,KEY,today,estimate,quantity)
+                    from trading.entry_protection import protective_prices
+                    from trading.strategy_risk import RiskBlocked, check_new_entry
+                    estimate = quote(kite, "NFO:" + contract["tradingsymbol"])
+                    limits = check_new_entry(user_id, KEY, today, estimate, quantity)
+                    try:
+                        protective_prices(contract, estimate, quantity, limits)
+                    except RiskBlocked as exc:
+                        journal.event("ENTRY_SKIPPED", "invalid_protective_stop", {
+                            "symbol": contract["tradingsymbol"], "premium": str(estimate),
+                            "quantity": quantity, "message": str(exc)})
+                        log.warning("Groww ORB skipped before BUY: %s", exc)
+                        continue
                 else:
                     contract=available_atm_option(instruments,today,signal["side"],spot)
                     quantity=int(contract["lot_size"])

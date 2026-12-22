@@ -337,6 +337,17 @@ class Executor:
         else:
             quantity = lot_size
         if self.live and self.key == KEY:
+            from trading.entry_protection import protective_prices
+            from trading.strategy_risk import RiskBlocked
+            try:
+                protective_prices(contract, premium, quantity, limits)
+            except RiskBlocked as exc:
+                self.journal.event("ENTRY_SKIPPED", reason="invalid_protective_stop",
+                                   symbol=contract["tradingsymbol"], premium=premium,
+                                   quantity=quantity, message=str(exc))
+                log.warning("Noise Area skipped before BUY: %s", exc)
+                engine.reject()
+                return False
             # Recheck after quote, funds and risk checks, before reserving a buy.
             try:
                 assert_no_contract_orders(self.kite, contract)
@@ -367,8 +378,11 @@ class Executor:
             from trading.strategy_risk import stop_limit_prices
             protection = None
             try:
-                trigger, limit = stop_limit_prices(premium, limits.risk_per_trade, quantity,
-                                                    Decimal(str(contract["tick_size"])), limits.stop_limit_buffer_pct)
+                if self.key == KEY:
+                    trigger, limit = protective_prices(contract, premium, quantity, limits)
+                else:
+                    trigger, limit = stop_limit_prices(premium, limits.risk_per_trade, quantity,
+                                                       Decimal(str(contract["tick_size"])), limits.stop_limit_buffer_pct)
                 def submit_stop(price):
                     return self.kite.place_order(variety=self.kite.VARIETY_REGULAR, exchange="NFO",
                         tradingsymbol=contract["tradingsymbol"], transaction_type=self.kite.TRANSACTION_TYPE_SELL,
