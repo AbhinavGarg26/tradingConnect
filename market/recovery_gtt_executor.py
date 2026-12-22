@@ -83,6 +83,10 @@ class ZerodhaRecoveryGttExecutor:
         self.allow_loss_recovery = allow_loss_recovery
 
     def process(self, db, position: dict, entry_price: float, ltp: float) -> None:
+        # Zerodha rejects GTT for intraday MIS. The position monitor still
+        # evaluates its software exits and loss limits independently.
+        if str(position.get("product", "")).upper() == "MIS":
+            return
         key = _key("zerodha", self.user_id, position)
         payload = _load(db, key)
         state = RecoveryGttState.from_payload(payload)

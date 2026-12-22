@@ -241,7 +241,7 @@ def run(kite, *, user_id, live=False, poll_seconds=5, max_risk_points=30,
 
 def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=30,
                  runtime_monitor=None):
-    instruments = [row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
+    instruments = None
     strategy = Nifty15mBreakout(max_risk_points=max_risk_points)
     last_time = None
     initialized = False
@@ -252,14 +252,12 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
     contract = None
     position_date = None
     today = datetime.now(IST).date()
-    expiry = next_week_expiry(instruments, today)
     if live:
         pending = [o for o in kite.orders()
                    if o.get("tag") == "NIFTY15BREAKOUT"
                    and o.get("status") not in {"COMPLETE", "REJECTED", "CANCELLED"}]
         if pending:
             raise RuntimeError("Unresolved strategy order found; reconcile in Kite before restarting")
-    log.info("NIFTY database candles; next-week expiry=%s; mode=%s", expiry, "LIVE" if live else "PAPER")
 
     while True:
         now = datetime.now(IST)
@@ -269,6 +267,10 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
             recorder.finish("completed")
             log.info("NIFTY session complete; runner is flat and stopping normally")
             return
+        if instruments is None:
+            instruments = [row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
+            expiry = next_week_expiry(instruments, today)
+            log.info("NIFTY database candles; next-week expiry=%s; mode=%s", expiry, "LIVE" if live else "PAPER")
         if live and strategy.position and recorder.trade_id:
             from trading.database import get_db
             from trading.strategy_records import StrategyTrade

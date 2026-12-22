@@ -23,4 +23,5 @@ def test_after_close_stops_flat_and_refuses_unresolved_trade(trade_id):
                 runner._run_session(kite, recorder=recorder)
             recorder.finish.assert_not_called()
         sleep.assert_not_called()
+        kite.instruments.assert_not_called()
         kite.place_order.assert_not_called()

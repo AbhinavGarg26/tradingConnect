@@ -90,6 +90,28 @@ class MarketExitExecutor:
             self.logger.critical("[%s] Cannot remove legacy GTT: %s", symbol, exc)
             return False
 
+    def _cancel_profit_limit(self, order):
+        order_id = str(order["order_id"])
+        if order_id in self._cancel_requested:
+            return
+        try:
+            self.kite.cancel_order(
+                variety=order.get("variety") or self.kite.VARIETY_REGULAR,
+                order_id=order_id, parent_order_id=order.get("parent_order_id"),
+            )
+        except Exception:
+            # A LIMIT can fill between the order-book read and cancellation.
+            # Only accept an explicit terminal status for this exact order.
+            history = self.kite.order_history(order_id)
+            latest = history[-1] if history else {}
+            if (str(latest.get("order_id")) != order_id
+                    or latest.get("status") not in TERMINAL_STATUSES):
+                raise
+            self.logger.info("Exit %s reached %s during cancellation", order_id, latest["status"])
+            return
+        self._cancel_requested.add(order_id)
+        self.logger.warning("Hard floor reached, cancellation requested for profit LIMIT %s", order_id)
+
     @_serialized
     def exit_position(
         self,
@@ -125,17 +147,7 @@ class MarketExitExecutor:
                     and force_market
                     and self._submitted_order_types.get(position_key) == self.kite.ORDER_TYPE_LIMIT
                 ):
-                    if owned_order_id not in self._cancel_requested:
-                        self.kite.cancel_order(
-                            variety=owned.get("variety") or self.kite.VARIETY_REGULAR,
-                            order_id=owned_order_id,
-                            parent_order_id=owned.get("parent_order_id"),
-                        )
-                        self._cancel_requested.add(owned_order_id)
-                        self.logger.warning(
-                            "[%s] Hard floor reached; cancellation requested for profit LIMIT %s",
-                            symbol, owned_order_id,
-                        )
+                    self._cancel_profit_limit(owned)
                     return owned_order_id
                 else:
                     self.logger.warning(
@@ -168,17 +180,7 @@ class MarketExitExecutor:
                 order = pending[-1]
                 if force_market and order.get("order_type") == self.kite.ORDER_TYPE_LIMIT:
                     order_id = str(order["order_id"])
-                    if order_id not in self._cancel_requested:
-                        self.kite.cancel_order(
-                            variety=order.get("variety") or self.kite.VARIETY_REGULAR,
-                            order_id=order_id,
-                            parent_order_id=order.get("parent_order_id"),
-                        )
-                        self._cancel_requested.add(order_id)
-                        self.logger.warning(
-                            "[%s] Hard floor reached; cancellation requested for profit LIMIT %s",
-                            symbol, order_id,
-                        )
+                    self._cancel_profit_limit(order)
                     return order_id
                 self.logger.warning(
                     "[%s] Exit order %s still %s; not placing a duplicate",
@@ -194,7 +196,7 @@ class MarketExitExecutor:
                 return None
 
             use_profit_limit = (
-                self._is_soft_profit_exit(reason)
+                not force_market and self._is_soft_profit_exit(reason)
                 and (limit_price is not None or reference_price is not None)
             )
             if use_profit_limit:

@@ -42,7 +42,7 @@ class GrowwReversalAdapter:
     def historical_data(self, *args, **kwargs):
         return self.market_data.historical_data(*args, **kwargs)
 
-    def orders(self):
+    def _read_orders(self):
         raw = []
         for page in range(501):
             rows = self.client._get('/order/list', {'segment': 'FNO', 'page': page, 'page_size': 100})['order_list']
@@ -51,7 +51,10 @@ class GrowwReversalAdapter:
                 break
         else:
             raise RuntimeError('Groww order history pagination incomplete')
-        self.raw_orders = raw
+        return raw
+
+    def orders(self):
+        raw = self.raw_orders = self._read_orders()
         normalized = []
         for row in raw:
             status = STATUS.get(row['order_status'].upper(), row['order_status'].upper())
@@ -69,6 +72,12 @@ class GrowwReversalAdapter:
         instruments = {(i['exchange'], i['tradingsymbol']): i for i in self.instruments()}
         self.orders()  # complete execution ledger, also cancels remaining reversal BUYs
         rows = self.client._get('/positions/user', {'segment': 'FNO'})['positions']
+        # Positions and executions can straddle a fill. Refresh both once
+        # without replaying the order-cancellation side effects in orders().
+        if any(r.get('exchange') == 'NSE' and int(r.get('quantity') or 0)
+               and execution_entry_price(self.raw_orders, r) is None for r in rows):
+            self.raw_orders = self._read_orders()
+            rows = self.client._get('/positions/user', {'segment': 'FNO'})['positions']
         self.raw_positions = {}
         normalized = []
         prices = self.market_data.ltp([f"NFO:{r['trading_symbol']}" for r in rows if int(r.get('quantity') or 0)]) if any(int(r.get('quantity') or 0) for r in rows) else {}

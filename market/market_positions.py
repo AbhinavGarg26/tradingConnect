@@ -4,7 +4,7 @@ from database.live_market_state import (
     sync_position_risk_state,
 )
 from market.market_exit import MarketExitExecutor
-from market.entry_price_tracker import CurrentEntryPriceTracker
+from market.entry_price_tracker import CurrentEntryPriceTracker, ExecutionQuantityMismatch
 from market.position_ltp_stream import PositionLtpStream
 from market.position_stops import PositionStopTracker, position_pnl_amount, position_pnl_pct
 from market.overnight_protection import carried_entry_price, overnight_protection_active
@@ -33,6 +33,15 @@ def _atr_trail_distance_pct(candles: list[dict], entry_price: float) -> float | 
 
     atr = sum(true_ranges) / len(true_ranges)
     return max(2.5, (ATR_MULTIPLIER * atr / entry_price) * 100)
+
+
+def _confirmed_flat(kite, position_key):
+    """Require an explicit flat row before dismissing an outdated snapshot."""
+    try:
+        rows = [p for p in kite.positions()["net"] if _position_key(p) == position_key]
+        return len(rows) == 1 and int(rows[0]["quantity"]) == 0
+    except Exception:
+        return False
 
 
 def _position_key(position: dict) -> str:
@@ -102,6 +111,7 @@ def process_open_positions(
         price_stream.update_tokens([])
         stop_tracker.remove_missing(set())
         exit_executor.remove_missing(set())
+        entry_price_tracker.remove_missing(set())
         logger.info("No open positions found.")
         return 0
 
@@ -145,6 +155,9 @@ def process_open_positions(
                 kite, position, allow_overnight_fallback=overnight
             )
         except Exception as exc:
+            if isinstance(exc, ExecutionQuantityMismatch) and _confirmed_flat(kite, position_key):
+                logger.info("[%s] Broker confirmed position closed during entry-price lookup", symbol)
+                continue
             logger.critical("[%s] Cannot resolve execution-derived entry price: %s", symbol, exc)
             continue
         if entry_changed:
@@ -193,6 +206,7 @@ def process_open_positions(
                 pnl_pct=pnl_pct,
                 hard_stop_loss_pct=pct_loss,
                 recent_prices=price_stream.recent_prices(token),
+                broker_profit_floor=str(position.get("product", "")).upper() != "MIS",
                 pnl_amount=pnl_amount,
                 max_loss_amount=max_loss_amount,
             )

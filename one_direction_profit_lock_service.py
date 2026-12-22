@@ -130,7 +130,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             sleep_fn(poll_seconds); continue
         position = executor.position
         if position:
-            if executor.synchronize(): sleep_fn(poll_seconds); continue
+            if executor.synchronize(gate): sleep_fn(poll_seconds); continue
             ltp = option_quote(kite, position.contract)
             position.peak = max(position.peak, ltp)
             trailing = gate.protected_stop(position.entry, position.peak, position.stop)
@@ -162,8 +162,11 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             continue
         allowed, reason = gate.allow_entry(side, snapshot)
         if not allowed:
-            log.info("PAPER ENTRY BLOCKED side=%s reason=%s", side, reason); continue
+            log.info("%s ENTRY BLOCKED side=%s reason=%s", "LIVE" if live else "PAPER", side, reason); continue
         position = executor.enter(side, snapshot, gate)
+        if position is None:
+            sleep_fn(poll_seconds)
+            continue
         journal.save_state(gate.state(), {"peak": str(position.peak)})
         next_idle_beat = time.monotonic() + 30
         log.info("%s BUY %s qty=%s premium=%s stop=%s expiry=%s", "LIVE" if live else "PAPER",

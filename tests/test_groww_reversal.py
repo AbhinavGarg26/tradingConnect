@@ -29,6 +29,16 @@ class GrowwAdapterTests(unittest.TestCase):
             return {'positions': [self.row]}
         raise AssertionError(path)
 
+    def test_refreshes_both_snapshots_once_when_a_fill_arrives(self):
+        self.adapter.client._get.side_effect = [
+            {'order_list': []}, {'positions': [self.row]},
+            {'order_list': [self.order]}, {'positions': [self.row]},
+        ]
+        position = self.adapter.positions()['net'][0]
+        self.assertEqual(position['buy_value'], 10000)
+        self.assertEqual(self.adapter.client._get.call_count, 4)
+        self.adapter.client._request.assert_not_called()
+
     def test_native_positions_and_execution_entry_are_normalized(self):
         p = self.adapter.positions()['net'][0]
         self.assertEqual((p['exchange'], p['instrument_token'], p['pnl']), ('NFO', 123, 950))

@@ -36,7 +36,7 @@ def coordinate_reads(kite, user_id, directory=None):
                 os.replace(tmp, path)
             return rows
 
-    def paced(*args, **kwargs):
+    def wait_for_history_slot():
         with (root / "history.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             lock.seek(0)
@@ -50,7 +50,18 @@ def coordinate_reads(kite, user_id, directory=None):
             lock.truncate()
             lock.write(str(time.monotonic() + .36))
             lock.flush()
-        return history(*args, **kwargs)
+
+    def paced(*args, **kwargs):
+        from kiteconnect.exceptions import NetworkException
+        wait_for_history_slot()
+        try:
+            return history(*args, **kwargs)
+        except NetworkException as exc:
+            if "kt-common" not in str(exc).lower():
+                raise
+            time.sleep(0.5)
+            wait_for_history_slot()
+            return history(*args, **kwargs)
 
     kite.instruments = catalog
     kite.historical_data = paced

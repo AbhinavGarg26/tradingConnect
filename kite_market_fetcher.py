@@ -20,6 +20,7 @@ from typing import Optional
 import pandas as pd
 from apscheduler.schedulers.blocking import BlockingScheduler
 from dotenv import load_dotenv
+from kiteconnect.exceptions import NetworkException
 
 from engines.sr_engine import compute_sr_levels
 from database.records_validation.db_values import normalize_db_params
@@ -324,7 +325,11 @@ def ensure_catalog_instrument(kite, db: Session, tracker: dict) -> Optional[int]
     values = catalog_values(matches[0])
     instrument_id = db.execute(text("""
         SELECT id FROM instruments WHERE instrument_token = :instrument_token
-        AND UPPER(symbol) = :symbol AND exchange = :exchange AND is_active
+        AND exchange = :exchange AND is_active
+        AND (UPPER(symbol) = :symbol OR (
+            :exchange = 'NSE' AND :symbol = 'NIFTY 50' AND :segment = 'INDICES'
+            AND instrument_token = 256265 AND UPPER(symbol) = 'NIFTY'
+        ))
     """), values).scalar()
     if instrument_id is None:
         # Never overwrite an unrelated symbol that reused this token.
@@ -847,8 +852,12 @@ def send_daily_volume_alerts(market_close: bool = False) -> None:
                 if not token:
                     continue
 
-                intraday = kite.historical_data(token, now - timedelta(days=35), now, "5minute")
-                daily = kite.historical_data(token, now - timedelta(days=45), now, "day") if market_close else []
+                try:
+                    intraday = kite.historical_data(token, now - timedelta(days=35), now, "5minute")
+                    daily = kite.historical_data(token, now - timedelta(days=45), now, "day") if market_close else []
+                except NetworkException as exc:
+                    log.warning("RVOL history unavailable for %s: %s", quote_key, exc)
+                    continue
                 metrics = daily_rvol_metrics(intraday, daily, now, market_close=market_close)
                 if not metrics or metrics["volume_ratio"] < DAILY_RVOL_ALERT_RATIO:
                     continue

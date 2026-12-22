@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger("MarketAnalytics")
 IST = ZoneInfo("Asia/Kolkata")
 SESSION_RESET_TIME = time(6, 0)
+_prior_flat_discrepancies: dict[tuple, dict[str, tuple]] = {}
 _TOTAL_CHARGES_CACHE: dict[tuple, float] = {}
 
 
@@ -349,10 +350,11 @@ def audit_open_quantities(
     db: Session,
     user_id: int,
     exchange_link_id: str,
+    *, net_positions=None,
 ) -> dict[str, tuple[int, int]]:
     """Validate the derived OPEN ledger against Kite's authoritative net positions."""
     db_rows = db.execute(text("""
-        SELECT tradingsymbol,
+        SELECT tradingsymbol, MAX(entry_time) AS latest_entry,
                SUM(CASE WHEN trade_type = 'BUY' THEN quantity ELSE -quantity END) AS net_quantity
         FROM market_trades
         WHERE status = 'OPEN'
@@ -364,19 +366,33 @@ def audit_open_quantities(
         "exchange_link_id": exchange_link_id,
     }).fetchall()
     db_quantities = {row.tradingsymbol: int(row.net_quantity or 0) for row in db_rows}
-    try:
-        net_positions = kite.positions().get("net", [])
-    except Exception as exc:
-        logger.error("Kite position audit fetch failed: %s", exc)
-        return {}
+    if net_positions is None:
+        try:
+            net_positions = kite.positions()["net"]
+        except Exception as exc:
+            logger.error("Kite position audit fetch failed: %s", exc)
+            return {}
     broker_quantities = _broker_position_quantities(net_positions)
 
     mismatches = compare_open_quantities(db_quantities, broker_quantities)
+    # Repeat every live discrepancy. For prior-session rows with no broker
+    # position, report once per day and again on any change or recurrence.
+    today = datetime.now(IST).date()
+    account = (user_id, exchange_link_id)
+    previous = _prior_flat_discrepancies.get(account, {})
+    historical = {row.tradingsymbol for row in db_rows
+                  if row.latest_entry and row.latest_entry.date() < today}
+    current = {}
     for symbol, (db_quantity, broker_quantity) in sorted(mismatches.items()):
+        if not broker_quantity and symbol in historical:
+            current[symbol] = (today, db_quantity)
+            if previous.get(symbol) == current[symbol]:
+                continue
         logger.critical(
             "[%s] OPEN QUANTITY MISMATCH: database=%s broker=%s",
             symbol, db_quantity, broker_quantity,
         )
+    _prior_flat_discrepancies[account] = current
     if not mismatches:
         logger.info("Open-quantity audit passed for %d symbols", len(set(db_quantities) | set(broker_quantities)))
     return mismatches
@@ -631,29 +647,38 @@ def reconcile_trades_from_start_of_day(
         )
         return set()
 
-    # Kite's positions endpoint is an aggregate audit signal.  Check it before
-    # the execution feed and remove any legacy synthetic adjustment rows, but
-    # never turn a position-level difference into a journal trade.
-    day_positions = None
-    repaired_broker_symbols: set[str] = set()
+    repaired = _sync_executions(kite, db, trade_user_id, exchange_link_id, day_start, correct_existing)
+    # Only compare realized P&L after the full execution repair. The minute
+    # pass deliberately defers corrections to existing rows.
     try:
-        day_positions = kite.positions().get("day", [])
-        repaired_broker_symbols = reconcile_broker_day_pnl(
-            db, trade_user_id, exchange_link_id, day_start, day_positions
-        )
-        if repaired_broker_symbols:
-            db.commit()
+        snapshot = kite.positions()
+        net_positions = snapshot["net"]
     except Exception as exc:
-        logger.error("Kite day-position reconciliation failed; execution reconciliation will continue: %s", exc)
+        logger.error("Kite position audit fetch failed: %s", exc)
+        return repaired
+    audit_open_quantities(kite, db, trade_user_id, exchange_link_id, net_positions=net_positions)
+    if correct_existing:
+        if "day" not in snapshot:
+            logger.error("Kite day-position audit unavailable")
+            return repaired
+        removed = reconcile_broker_day_pnl(
+            db, trade_user_id, exchange_link_id, day_start, snapshot["day"]
+        )
+        if removed:
+            db.commit()
+            repaired |= removed
+    return repaired
 
+
+def _sync_executions(kite, db, trade_user_id, exchange_link_id, day_start, correct_existing):
+    today = day_start.date()
     try:
         executions = kite.trades()
     except Exception as exc:
         logger.error("Kite execution fetch failed: %s", exc)
-        return repaired_broker_symbols
+        return set()
     if not executions:
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
-        return repaired_broker_symbols
+        return set()
 
     total_charges_column_exists = db.execute(text("""
         SELECT EXISTS (
@@ -667,7 +692,7 @@ def reconcile_trades_from_start_of_day(
             "market_trades.total_charges is missing; apply "
             "resources/add_market_trades_total_charges.sql"
         )
-        return repaired_broker_symbols
+        return set()
 
     todays_executions = [e for e in executions if _execution_time(e).date() == today]
     order_executions = aggregate_order_executions(todays_executions)
@@ -677,12 +702,10 @@ def reconcile_trades_from_start_of_day(
         logger.error("Kite order-detail fetch failed; using default order metadata: %s", exc)
         raw_orders = []
     if not attach_order_charges(kite, order_executions, raw_orders):
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
-        return repaired_broker_symbols
+        return set()
     expected_rows = build_fifo_trade_rows(order_executions)
     if not expected_rows:
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
-        return repaired_broker_symbols
+        return set()
 
     repaired_misattributed_symbols = set()
     if correct_existing:
@@ -710,7 +733,6 @@ def reconcile_trades_from_start_of_day(
     repaired_execution_symbols = (
         repaired_misattributed_symbols
         | repaired_carryover_symbols
-        | repaired_broker_symbols
     )
 
     all_symbols = {row["tradingsymbol"] for row in expected_rows}
@@ -741,15 +763,13 @@ def reconcile_trades_from_start_of_day(
 
     repairable = all_symbols - carryover_symbols
     if not repairable:
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
         return repaired_execution_symbols
 
-    if day_positions is None:
-        try:
-            day_positions = kite.positions().get("day", [])
-        except Exception as exc:
-            logger.error("Kite day-position validation failed; auto-repair skipped: %s", exc)
-            return repaired_execution_symbols
+    try:
+        day_positions = kite.positions()["day"]
+    except Exception as exc:
+        logger.error("Kite day-position validation failed; auto-repair skipped: %s", exc)
+        return repaired_execution_symbols
     expected_day_quantities = _row_open_quantities(expected_rows)
     broker_day_quantities = _broker_position_quantities(day_positions)
     unsafe_symbols = {
@@ -765,7 +785,6 @@ def reconcile_trades_from_start_of_day(
         )
     repairable -= unsafe_symbols
     if not repairable:
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
         return repaired_execution_symbols
 
     actual_query = text("""
@@ -791,14 +810,12 @@ def reconcile_trades_from_start_of_day(
 
     if signatures_match(actual_rows, expected_repairable):
         logger.info("Trade reconciliation passed for %d symbols", len(repairable))
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
         return repaired_execution_symbols
 
     # The one-minute pass is append-focused: it may add a wholly new symbol,
     # but leaves any existing journal correction to the ten-minute audit.
     if actual_rows and not correct_existing:
         logger.info("Existing journal differences deferred to ten-minute reconciliation")
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
         return repaired_execution_symbols
 
     # When the execution identities still match, correct mutable values in
@@ -835,7 +852,6 @@ def reconcile_trades_from_start_of_day(
             "Trade reconciliation corrected %d journal rows in place",
             len(expected_repairable),
         )
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
         return repaired_execution_symbols | corrected_symbols
 
     dependent_fk_count = db.execute(text("""
@@ -853,7 +869,6 @@ def reconcile_trades_from_start_of_day(
             "market_trades has %s dependent foreign keys",
             dependent_fk_count,
         )
-        audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
         return repaired_execution_symbols
 
     delete_query = text("""
@@ -892,12 +907,11 @@ def reconcile_trades_from_start_of_day(
         })
     db.commit()
 
-    root_symbols = repaired_misattributed_symbols | repaired_carryover_symbols | repaired_broker_symbols | {row["symbol"] for row in expected_repairable}
+    root_symbols = repaired_misattributed_symbols | repaired_carryover_symbols | {row["symbol"] for row in expected_repairable}
     logger.warning(
         "Trade reconciliation repaired %d rows across %d symbols",
         len(expected_repairable), len(repairable),
     )
-    audit_open_quantities(kite, db, trade_user_id, exchange_link_id)
     return root_symbols
 
 

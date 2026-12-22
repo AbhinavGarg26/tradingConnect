@@ -11,7 +11,7 @@ from trading.reference_live_execution import (
     FINAL, UncertainOrder, assert_no_contract_orders, confirm_market_order,
     contract_quantity, fresh_price,
 )
-from trading.strategy_risk import check_new_entry, stop_limit_prices
+from trading.strategy_risk import RiskBlocked, check_new_entry, stop_limit_prices
 from trading.trade_execution_lock import trade_execution_lock
 
 log = logging.getLogger(__name__)
@@ -43,6 +43,24 @@ class ProfitPosition:
     peak: Decimal
     stop: Decimal
     paper: bool
+
+
+def initial_stop_prices(premium, quantity, tick, limits, gate):
+    """Keep a representable rupee stop, falling back to the strategy's initial stop."""
+    risk = limits.risk_per_trade
+    try:
+        trigger, limit = stop_limit_prices(premium, risk, quantity, tick, limits.stop_limit_buffer_pct)
+    except RiskBlocked:
+        # The maximum loss may exceed the lot value on expiry day. The
+        # strategy's percentage stop is tighter and uses the same tick rules.
+        fallback_risk = (premium - gate.initial_stop(premium)) * quantity
+        if not 0 < fallback_risk < risk:
+            raise
+        trigger, limit = stop_limit_prices(
+            premium, fallback_risk, quantity, tick, limits.stop_limit_buffer_pct)
+    if trigger >= premium:
+        raise RiskBlocked("Initial stop must be below the option premium")
+    return trigger, limit
 
 
 def stop_state(kite, order_id, *, expected=None):
@@ -156,12 +174,19 @@ class ProfitLockExecutor:
         book = option_book(self.kite, contract, now)
         premium = book["ask"]
         self.journal.event("OPTION_BOOK", "entry_quote", details=book)
-        limits = check_new_entry(self.user_id, KEY, now.date(), premium, quantity) if self.live else None
-        initial_stop = (premium * Decimal("0.90")).quantize(Decimal("0.05"))
+        initial_stop = gate.initial_stop(premium)
         if self.live:
-            # Refuse an impossible stop before buying a low-premium option.
-            stop_limit_prices(premium, limits.risk_per_trade, quantity,
-                              Decimal(str(contract["tick_size"])), limits.stop_limit_buffer_pct)
+            tick = Decimal(str(contract["tick_size"]))
+            try:
+                limits = check_new_entry(self.user_id, KEY, now.date(), premium, quantity)
+                trigger, _ = initial_stop_prices(premium, quantity, tick, limits, gate)
+                if trigger >= book["bid"]:
+                    raise RiskBlocked("Bid is already at or below the planned stop")
+            except RiskBlocked as exc:
+                self.journal.event("ENTRY_SKIPPED", "risk_blocked", details={
+                    "symbol": contract["tradingsymbol"], "premium": premium, "reason": str(exc)})
+                log.warning("Profit Lock entry skipped: %s", exc)
+                return None
         self.journal.reserve_entry(side, snapshot, contract, quantity, premium)
         order_id = None
         if self.live:
@@ -170,10 +195,7 @@ class ProfitLockExecutor:
                 tag=ENTRY_TAG,
             )
             try:
-                trigger, limit = stop_limit_prices(
-                    premium, limits.risk_per_trade, quantity, Decimal(str(contract["tick_size"])),
-                    limits.stop_limit_buffer_pct,
-                )
+                trigger, limit = initial_stop_prices(premium, quantity, tick, limits, gate)
             except Exception:
                 # Record the actual fill even if slippage invalidated the preflight.
                 from strategy_guardian import emergency_exit
@@ -228,10 +250,18 @@ class ProfitLockExecutor:
         self.position = None
         return pnl
 
-    def synchronize(self):
+    def synchronize(self, gate):
         if not self.live or self.position is None: return False
         trade = self.journal.trade_snapshot()
-        if trade.status == "closed": self.position = None; self.journal.trade_id = None; return True
+        if trade.status == "closed":
+            if trade.gross_option_pnl is None:
+                raise UncertainOrder("Closed broker trade is missing its realized P&L")
+            gate.record_closed_trade(trade.gross_option_pnl)
+            gate.record_exit(self.now_fn())
+            self.journal.save_state(gate.state(), {})
+            self.position = None
+            self.journal.trade_id = None
+            return True
         if trade.status == "exit_pending": return True
         if trade.status != "open": raise UncertainOrder(f"Trade is {trade.status}; reconcile")
         return False

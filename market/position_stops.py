@@ -131,6 +131,7 @@ class PositionStopTracker:
         now=None,
         charge_floor_pct: float = 0.0,
         atr_trail_distance_pct: Optional[float] = None,
+        broker_profit_floor: bool = True,
     ) -> Optional[str]:
         """Return an exit instruction reason, or None while holding."""
         del recent_prices, now, charge_floor_pct
@@ -152,12 +153,13 @@ class PositionStopTracker:
         del atr_trail_distance_pct
         requested_floor = locked_profit_for_peak(state.peak_pnl_pct)
         if requested_floor is not None:
-            # The first +10% milestone is protected by a broker-side +5% GTT.
-            # Do not duplicate it with the old +2.5% software market exit.
             if state.peak_pnl_pct < PROFIT_LADDER_START_PCT + PROFIT_LADDER_STEP_PCT:
-                state.profit_breach_level = None
-                state.profit_limit_target_pct = None
-                return None
+                if broker_profit_floor:
+                    state.profit_breach_level = None
+                    state.profit_limit_target_pct = None
+                    return None
+                # MIS cannot carry a GTT. Mirror the existing +10% -> +5% rule.
+                requested_floor = 5.0
             state.profit_breach_level = max(
                 state.profit_breach_level or requested_floor,
                 requested_floor,

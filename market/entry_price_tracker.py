@@ -6,6 +6,10 @@ from analytics.trade_reconciliation import aggregate_order_executions, build_fif
 from market.overnight_protection import carried_entry_price
 
 
+class ExecutionQuantityMismatch(RuntimeError):
+    """The execution ledger and broker snapshot disagree."""
+
+
 class CurrentEntryPriceTracker:
     def __init__(self):
         self._cache: dict[str, tuple[tuple, float]] = {}
@@ -34,7 +38,10 @@ class CurrentEntryPriceTracker:
         if cached and cached[0] == marker:
             return cached[1], False
 
-        rows = build_fifo_trade_rows(aggregate_order_executions(kite.trades()))
+        # FIFO journal rows omit product. Isolate the broker position before
+        # replay so simultaneous NRML and MIS holdings never share a basis.
+        fills = (fill for fill in kite.trades() if self.position_key(fill) == key)
+        rows = build_fifo_trade_rows(aggregate_order_executions(fills))
         expected_quantity = int(position.get("quantity") or 0)
         expected_side = "BUY" if expected_quantity > 0 else "SELL"
         matching = [
@@ -53,7 +60,7 @@ class CurrentEntryPriceTracker:
                 changed = cached is not None and cached[0] != marker
                 self._cache[key] = (marker, round(fallback, 4))
                 return round(fallback, 4), changed
-            raise RuntimeError(
+            raise ExecutionQuantityMismatch(
                 f"execution ledger quantity {total_qty} != broker position {expected_qty}"
             )
         price = sum(float(row["entry_price"]) * int(row["quantity"]) for row in matching) / total_qty
