@@ -1,4 +1,4 @@
-from price_movement import track_price_movement
+from market.tracks.price_movement import track_price_movement
 
 
 def test_first_price_sets_anchor_without_alert():

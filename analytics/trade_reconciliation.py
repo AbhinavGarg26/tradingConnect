@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict, deque
 from datetime import datetime, time
+from decimal import Decimal, ROUND_HALF_UP
 import logging
 import re
 import time as monotonic_time
@@ -231,13 +232,21 @@ def _parse_option_type(tradingsymbol: str) -> str:
     return "EQ"
 
 
+def _stored_amount(value):
+    # PostgreSQL market_trades stores money at scale 2, rounding ties away
+    # from zero. Preserve full execution precision until this comparison.
+    if value is None:
+        return None
+    return Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
 def _signature(row: dict) -> tuple:
     return (
         row["tradingsymbol"], row["trade_type"], int(row["quantity"]),
-        round(float(row["entry_price"]), 4),
-        round(float(row["exit_price"]), 4) if row.get("exit_price") is not None else None,
-        round(float(row["realized_pnl"]), 2) if row.get("realized_pnl") is not None else None,
-        round(float(row.get("total_charges") or 0), 4),
+        _stored_amount(row["entry_price"]),
+        _stored_amount(row.get("exit_price")),
+        _stored_amount(row.get("realized_pnl")),
+        _stored_amount(row.get("total_charges") or 0),
         row["status"], str(row["entry_order_id"]),
         str(row["exit_order_id"]) if row.get("exit_order_id") else None,
         row["entry_time"].replace(tzinfo=None, microsecond=0),
@@ -836,7 +845,13 @@ def _sync_executions(kite, db, trade_user_id, exchange_link_id, day_start, corre
                 updated_at = NOW()
             WHERE id = :id
         """)
+        corrected_symbols = set()
+        corrected_count = 0
         for identity, expected in expected_by_identity.items():
+            if _signature(actual_by_identity[identity]) == _signature(expected):
+                continue
+            corrected_symbols.add(expected["symbol"])
+            corrected_count += 1
             db.execute(update_query, {
                 "id": actual_by_identity[identity]["id"],
                 "entry_price": expected["entry_price"],
@@ -847,10 +862,9 @@ def _sync_executions(kite, db, trade_user_id, exchange_link_id, day_start, corre
                 "exit_time": expected.get("exit_time"),
             })
         db.commit()
-        corrected_symbols = {row["symbol"] for row in expected_repairable}
         logger.warning(
             "Trade reconciliation corrected %d journal rows in place",
-            len(expected_repairable),
+            corrected_count,
         )
         return repaired_execution_symbols | corrected_symbols
 

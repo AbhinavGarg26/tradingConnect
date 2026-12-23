@@ -19,10 +19,11 @@ STRATEGY_KEY = "nifty_15m_breakout"
 def prior_strategy_trades(user_id: int, trading_date: date) -> bool:
     """A late live start is safe only if this strategy has not traded today."""
     with get_db() as db:
-        return bool(db.scalar(select(func.count()).select_from(StrategyTrade).where(
+        return bool(db.scalar(select(func.count()).select_from(StrategyTrade).join(
+            StrategyRun, StrategyRun.id == StrategyTrade.strategy_run_id).where(
             StrategyTrade.user_id == user_id,
             StrategyTrade.strategy_key == STRATEGY_KEY,
-            StrategyTrade.mode == "live",
+            StrategyRun.mode == "live",
             StrategyTrade.trading_date == trading_date,
         )))
 
@@ -153,10 +154,11 @@ class StrategyRecorder:
 
     def begin_trade(self, decision, contract, quantity, trade_number):
         with get_db() as db:
-            count = db.scalar(select(func.count()).select_from(StrategyTrade).where(
+            count = db.scalar(select(func.count()).select_from(StrategyTrade).join(
+                StrategyRun, StrategyRun.id == StrategyTrade.strategy_run_id).where(
                 StrategyTrade.user_id == self.user_id,
                 StrategyTrade.strategy_key == STRATEGY_KEY,
-                StrategyTrade.mode == self.mode,
+                StrategyRun.mode == self.mode,
                 StrategyTrade.trading_date == decision.time.date(),
             ))
             if count >= 4:
@@ -211,10 +213,14 @@ class StrategyRecorder:
                 details={"order_id": str(order_id), "filled_quantity": 0}))
         self.trade_id = None
 
-    def entry_filled(self, order_id, premium):
+    def entry_filled(self, order_id, premium, *, fallback=None):
         with get_db() as db:
-            trade = db.get(StrategyTrade, self.trade_id)
-            trade.entry_order_id = str(order_id)
+            trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
+            if fallback:
+                from trading.funds_fallback import record_fallback
+                record_fallback(db, trade, self.run_id, fallback)
+            else:
+                trade.entry_order_id = str(order_id)
             trade.entry_premium = premium
             trade.entry_confirmed_at = datetime.now(timezone.utc)
             trade.status = "open"
@@ -252,16 +258,17 @@ class StrategyRecorder:
             trade.exit_signal_time = signal_time(decision)
             trade.exit_reason = decision.reason
             trade.exit_index = decision.index_price
+            mode = trade.mode
             trade.status = "exit_pending" if self.mode == "live" else "closed"
             direction = Decimal(1) if trade.side == "CE" else Decimal(-1)
             trade.index_points = direction * (decision.index_price - trade.entry_index)
             trade.updated_at = datetime.now(timezone.utc)
-        self.event(decision, trade_id=self.trade_id)
+        self.event(decision, trade_id=self.trade_id, details={"mode":mode})
 
     def exit_filled(self, order_id, premium):
         with get_db() as db:
             trade = db.get(StrategyTrade, self.trade_id)
-            trade.exit_order_id = str(order_id)
+            trade.exit_order_id = str(order_id) if order_id is not None else None
             trade.exit_premium = premium
             trade.exit_confirmed_at = datetime.now(timezone.utc)
             trade.gross_option_pnl = (premium - trade.entry_premium) * trade.quantity

@@ -1,7 +1,7 @@
 """Signal-to-intent coordinator; execution effects are supplied by the selected adapter."""
 from datetime import datetime,time,timedelta
 from strategies.nifty_daily_ema_monthly import sessions_to_expiry
-from trading.ema_execution import aware,ReconciliationRequired
+from trading.ema_execution import aware,ManualExitConfirmed,ReconciliationRequired
 
 
 class Worker:
@@ -21,7 +21,10 @@ class Worker:
         if self.store.state()['status'] in {'halted','reconcile'}:
             raise ReconciliationRequired('Checkpoint requires manual reconciliation before resuming')
         position=self.store.position()
-        self.executor.broker.verify_owned(position)
+        manual_exit = None if position and position.get("fallback") else self.executor.broker.verify_owned(position)
+        if manual_exit:
+            self.store.record_manual_exit(position, manual_exit, now)
+            raise ManualExitConfirmed('Broker confirmed manual exit, ending EMA run')
         if position and position['expiry']<now.date():
             raise ReconciliationRequired('Recorded option expired; manual settlement reconciliation required')
         state=self.store.state()
@@ -41,10 +44,11 @@ class Worker:
             elif not position and snapshot['enter'] and self.fresh(snapshot,now):
                 pending=self._signal('entry',snapshot['time'],snapshot['deadline'])
             self.store.checkpoint(snapshot['time'],pending)
+            mode = 'paper' if position and position.get('fallback') else self.store.mode
             details={'side':self.side if snapshot['trend_valid'] else None,'trend':'bullish' if snapshot['bullish'] else 'bearish',
                      'decision':pending.get('action','hold' if position else 'wait'), 'signal':pending.get('action','hold' if position else 'wait'),
                      'completed_date':str(snapshot['time'].date()),'fast_ema':snapshot['fast'],'slow_ema':snapshot['slow'],
-                     'mode':self.store.mode,'real_orders_enabled':self.store.mode=='live'}
+                     'mode':mode,'real_orders_enabled':mode=='live'}
             action=('BULLISH_EMA_SIGNAL' if snapshot.get('kind')=='bullish_calls' else
                     'DAILY_EMA_SIGNAL' if self.side=='CE' else 'BEARISH_EMA_SIGNAL')
             self.store.event(action,'completed_candle',details,now)

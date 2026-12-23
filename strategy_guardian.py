@@ -67,7 +67,7 @@ def reserve_exit(trade_id, reason, *, recover_pending=False):
 def mark_reconcile(trade_id, message):
     with get_db() as db:
         row = db.get(StrategyTrade, trade_id, with_for_update=True)
-        if row.status != "closed":
+        if row.mode == "live" and row.status not in {"closed", "rejected"}:
             row.status = "reconcile"
             row.error_message = message[:2000]
             row.updated_at = datetime.now(timezone.utc)
@@ -232,6 +232,11 @@ def recover_pending_trade(kite, trade):
                 db.expunge(recovered)
             emergency_exit(kite, recovered, "entry_recovered_without_protection")
         elif order["status"] in {"REJECTED", "CANCELLED"}:
+            # A zero-fill margin refusal can be converted to a paper position
+            # by the runner. A stale guardian snapshot must not overwrite it.
+            from trading.funds_fallback import rejected_funds
+            if rejected_funds(order) and now - utc_stamp(trade.updated_at) < timedelta(seconds=30):
+                return
             mark_reconcile(trade.id, f"Entry order {order['status']}; verify no partial fill")
         return
 

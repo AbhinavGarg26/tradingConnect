@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta, timezone
 
-from proximity_alerts import alert_is_due, proximity_condition
+from market.alerts.proximity_alerts import alert_is_due, proximity_condition
 
 
 def test_explicit_zone_detects_near_price():

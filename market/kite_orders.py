@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import inspect
+from datetime import datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from kiteconnect import KiteConnect
 from kiteconnect.exceptions import InputException
@@ -63,3 +65,34 @@ def place_protected_market_order(kite, *, market_protection: int = AUTO_MARKET_P
         params=request_params,
     )
     return response["order_id"]
+
+
+def matching_entries(kite, contract, quantity, started, *, tag, product):
+    """Scope broker evidence to this entry attempt."""
+    matches = []
+    for order in kite.orders():
+        stamp = order.get("order_timestamp")
+        if not isinstance(stamp, datetime):
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+        if (stamp >= started.replace(microsecond=0)
+                and order.get("tag") == tag
+                and order.get("exchange") == "NFO" and order.get("product") == product
+                and order.get("transaction_type") == "BUY"
+                and order.get("tradingsymbol") == contract["tradingsymbol"]
+                and int(order.get("quantity") or 0) == quantity):
+            matches.append(order)
+    return matches
+
+
+def rejected_mis_entry(kite, contract, quantity, started, *, tag):
+    matches = matching_entries(kite, contract, quantity, started, tag=tag, product="MIS")
+    if len(matches) == 1:
+        order = matches[0]
+        # Kite can keep the entire unexecuted quantity in pending_quantity
+        # on a terminal REJECTED order. Only the explicit fill count matters.
+        if (order.get("status") == "REJECTED" and order.get("filled_quantity") == 0
+                and order.get("order_id")):
+            return order
+    return None

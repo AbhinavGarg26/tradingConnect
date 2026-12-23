@@ -62,6 +62,10 @@ class DatabaseSessionJournal:
                     elif trade.status=='exit_pending':trade.exit_order_id=details['order_id']
                 elif action=='ENTRY_FILLED':
                     if trade.status!='entry_pending':raise RuntimeError('Entry reservation changed')
+                    if details.get('fallback_reason'):
+                        from trading.funds_fallback import ConfirmedInsufficientFunds, record_fallback
+                        record_fallback(db, trade, self.run_id, ConfirmedInsufficientFunds(
+                            details['fallback_reason'], details.get('rejected_order_id')))
                     trade.status='open';trade.entry_premium=Decimal(details['premium'])
                     trade.entry_index=Decimal(details['index']);trade.initial_stop=trade.current_stop=Decimal(details['stop'])
                     trade.target=Decimal(details['target']);trade.entry_confirmed_at=now

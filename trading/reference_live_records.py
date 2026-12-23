@@ -93,17 +93,19 @@ class ReferenceRecorder:
 
     def entry_filled(self, order_id, premium, index_price, *, paper, fallback_reason):
         with get_db() as db:
-            row=db.get(StrategyTrade,self.trade_id)
+            row=db.get(StrategyTrade,self.trade_id,with_for_update=True)
+            if fallback_reason:
+                from trading.funds_fallback import record_fallback
+                record_fallback(db, row, self.run_id, fallback_reason)
             row.mode='paper' if paper else 'live'
             row.entry_order_id=order_id
             row.entry_premium=premium
             row.entry_index=index_price
             row.status='open'
             row.entry_confirmed_at=row.updated_at=datetime.now(timezone.utc)
-            if fallback_reason:row.error_message='Paper fallback: '+fallback_reason[:1500]
         self.event('ENTRY_FILLED','insufficient_funds_paper_fallback' if fallback_reason else 'confirmed',
                    details={'mode': 'paper' if paper else 'live', 'premium': str(premium),
-                            'fallback_reason': fallback_reason, 'fill_source': 'quote_simulation' if paper else 'broker_order'})
+                            'fallback_reason': str(fallback_reason) if fallback_reason else None, 'fill_source': 'quote_simulation' if paper else 'broker_order'})
 
     def set_entry_index(self, price):
         with get_db() as db:

@@ -8,6 +8,23 @@ load_nifty_environment()
 from trading.order_failure_alerts import instrument_kite
 
 
+def test_telegram_connection_retry_is_bounded_and_keeps_token_out_of_logs(caplog):
+    import httpx
+    from trading.alerts import Alerter
+    alert = Alerter('test-secret', 'chat')
+    with patch('trading.alerts.httpx.post', side_effect=[httpx.ConnectError('reset'), Mock()]) as post:
+        assert alert.send('message')
+        assert post.call_count == 2
+    with patch('trading.alerts.httpx.post', side_effect=ConnectionResetError('test-secret')) as post:
+        assert not alert.send('message')
+        assert post.call_count == 2
+    response = httpx.Response(400, request=httpx.Request('POST', 'https://example.org/test-secret'))
+    with patch('trading.alerts.httpx.post', return_value=response) as post:
+        assert not alert.send('message')
+        post.assert_called_once()
+    assert 'test-secret' not in caplog.text
+
+
 def test_kite_failure_alert_preserves_exception_and_does_not_retry():
     error = RuntimeError('Insufficient funds')
     kite = Mock(_post=Mock(side_effect=error))

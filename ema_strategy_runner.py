@@ -57,7 +57,7 @@ def main():
     load_nifty_environment()
     from trading.database import get_db,engine
     from trading.user_token import fetch_user_token
-    from trading.ema_execution import Store,Executor
+    from trading.ema_execution import Store,Executor,ManualExitConfirmed
     from trading.ema_broker import KiteBroker,PaperBroker
     from trading.ema_worker import Worker
     from trading.ema_feed import Calendar
@@ -133,6 +133,9 @@ def main():
                 if finish_daily_run(args.strategy,store,datetime.now(IST)):return
                 store.heartbeat(datetime.now(IST))
                 retry_clock.sleep(args.poll_seconds)
+        except ManualExitConfirmed as exc:
+            log.info('%s', exc)
+            store.heartbeat(datetime.now(IST), 'stopped', str(exc))
         except BaseException as exc:
             store.heartbeat(datetime.now(IST),'stopped' if isinstance(exc,KeyboardInterrupt) else 'failed',str(exc)[:2000])
             raise

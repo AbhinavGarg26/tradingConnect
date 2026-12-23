@@ -5,22 +5,11 @@ from decimal import Decimal
 import time
 
 from market.kite_orders import place_protected_market_order
+from trading.funds_fallback import (ConfirmedInsufficientFunds, UncertainOrder, funds_message,
+                                    placement_refusal, rejected_funds, verify_flat)
 
 TAG = 'NIFTY30REFV3'
 FINAL = {'COMPLETE', 'REJECTED', 'CANCELLED'}
-
-
-class ConfirmedInsufficientFunds(RuntimeError):
-    """Only raised for a broker-confirmed rejection with zero filled quantity."""
-
-
-class UncertainOrder(RuntimeError):
-    pass
-
-
-def funds_message(message):
-    value = str(message or '').lower()
-    return 'insufficient funds' in value or 'margin exceeds' in value
 
 
 def select_offset_contract(instruments, today, side, spot, positions, orders):
@@ -62,6 +51,7 @@ def select_offset_contract(instruments, today, side, spot, positions, orders):
 def confirm_market_order(kite, contract, transaction, quantity, journal, *, exit_order=False,
                          sleep_fn=time.sleep, attempts=20, tag=TAG):
     """Submit once. Never retry an ambiguous submission or partially filled order."""
+    started = datetime.now().astimezone()
     try:
         order_id = place_protected_market_order(
             kite, variety=kite.VARIETY_REGULAR, exchange='NFO',
@@ -70,9 +60,10 @@ def confirm_market_order(kite, contract, transaction, quantity, journal, *, exit
             validity=kite.VALIDITY_DAY, tag=tag,
         )
     except Exception as exc:
-        # Kite documents MarginException as a definitive order-placement rejection.
-        if not exit_order and type(exc).__name__ == 'MarginException':
-            raise ConfirmedInsufficientFunds(str(exc)) from exc
+        if not exit_order and transaction == kite.TRANSACTION_TYPE_BUY:
+            refusal = placement_refusal(kite, contract, quantity, tag, started, exc)
+            if refusal:
+                raise refusal from exc
         raise UncertainOrder(f'Order submission failed ({type(exc).__name__}); reconcile before retry') from exc
     try:
         journal.order_submitted(str(order_id), exit_order=exit_order)
@@ -91,9 +82,10 @@ def confirm_market_order(kite, contract, transaction, quantity, journal, *, exit
             return str(order_id), premium
         if state['status'] in {'REJECTED', 'CANCELLED'}:
             message = str(state.get('status_message') or state.get('status_message_raw') or '')
-            if (not exit_order and state['status'] == 'REJECTED' and filled == 0
-                    and int(state.get('pending_quantity') or 0) == 0 and funds_message(message)):
-                raise ConfirmedInsufficientFunds(message)
+            if not exit_order and transaction == kite.TRANSACTION_TYPE_BUY:
+                refusal = rejected_funds(state, order_id)
+                if refusal:
+                    raise refusal
             raise UncertainOrder(f'Order {order_id} {state["status"]}, filled={filled}: {message}')
         sleep_fn(1)
     raise UncertainOrder(f'Order {order_id} not confirmed; no retry permitted')
@@ -191,11 +183,8 @@ class ReferenceExecutor:
                 order_id, premium = confirm_market_order(
                     self.kite, contract, self.kite.TRANSACTION_TYPE_BUY, quantity, self.journal)
             except ConfirmedInsufficientFunds as exc:
-                # Confirm no live position/order remains before entering a simulated trade.
-                assert_no_contract_orders(self.kite, contract)
-                if contract_quantity(self.kite, contract) != 0:
-                    raise UncertainOrder('Position exists after funds rejection; paper fallback forbidden')
-                paper, reason = True, str(exc)
+                verify_flat(self.kite, contract)
+                paper, reason = True, exc
                 premium = fresh_price(self.kite, symbol, self.now_fn())
         # Record a confirmed broker fill before any later market-data request can fail.
         self.journal.entry_filled(order_id, premium, spot, paper=paper, fallback_reason=reason)

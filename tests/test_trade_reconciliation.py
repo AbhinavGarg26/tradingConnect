@@ -178,6 +178,17 @@ class TradeReconciliationTests(unittest.TestCase):
 
         self.assertTrue(signatures_match([open_row, closed_row], [closed_row, open_row]))
 
+    def test_signatures_compare_postgres_money_precision_only(self):
+        row = dict(tradingsymbol="TEST", trade_type="BUY", quantity=65, status="CLOSED",
+                   entry_time=datetime(2026, 12, 23, 9, 30), exit_time=datetime(2026, 12, 23, 10),
+                   entry_order_id="a", exit_order_id="b", entry_price=12.345,
+                   exit_price=12.2312, total_charges=10.245, realized_pnl=-7.395)
+        stored = dict(row, entry_price=12.35, exit_price=12.23, total_charges=10.25, realized_pnl=-7.40)
+        self.assertTrue(signatures_match([stored], [row]))
+        for change in [dict(entry_price=12.34), dict(exit_price=12.24), dict(total_charges=10.26),
+                       dict(realized_pnl=-7.39), dict(exit_order_id="different")]:
+            self.assertFalse(signatures_match([dict(stored, **change)], [row]))
+
     def test_partial_fills_of_same_order_are_not_lost(self):
         executions = [
             execution("BUY1", "T1", "BUY", 40, 100, "2026-08-31 09:20:00"),

@@ -15,9 +15,11 @@ from datetime import datetime, timedelta, timezone, time as clock_time
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from market.kite_orders import place_protected_market_order
+from market.kite_orders import place_protected_market_order, rejected_mis_entry
 from market.candle_polling import ClosedCandlePoller, is_rate_limit
 from strategies.groww_orb_intraday import GrowwOrbIntraday
+from trading.funds_fallback import (ConfirmedInsufficientFunds, placement_refusal, record_fallback,
+                                    rejected_funds, verify_flat)
 from trading.strategy_records import StrategyRun, StrategyTrade, StrategyEvent
 
 IST = ZoneInfo("Asia/Kolkata")
@@ -98,20 +100,44 @@ class Journal:
         from trading.database import get_db
         with get_db() as db: db.add(StrategyEvent(strategy_run_id=self.run_id,strategy_trade_id=self.trade_id,
             occurred_at=datetime.now(timezone.utc),action=action,reason=reason,details=details or {}))
-    def begin(self, signal, contract, quantity, spot):
+    def begin(self, signal, contract, quantity, spot, *, paper=False):
         from trading.database import get_db
         with get_db() as db:
             trade=StrategyTrade(strategy_run_id=self.run_id,user_id=self.user_id,strategy_key=KEY,
-                strategy_version=VERSION,mode="live" if self.live else "paper",trading_date=self.today,
+                strategy_version=VERSION,mode="live" if self.live and not paper else "paper",trading_date=self.today,
                 trade_number=1,status="entry_pending" if self.live else "open",side=signal["side"],
                 option_symbol=contract["tradingsymbol"],option_expiry=contract["expiry"],option_strike=contract["strike"],
                 lot_count=1,quantity=quantity,entry_signal_time=signal["signal_time"],entry_reason=signal["setup"],
                 entry_index=spot,initial_stop=Decimal(str(signal["stop"])),current_stop=Decimal(str(signal["stop"])))
             db.add(trade);db.flush();self.trade_id=trade.id
-    def filled(self, order_id, premium):
+    def rejected(self, order):
+        from trading.database import get_db
+        if (order.get("status") != "REJECTED" or order.get("filled_quantity") != 0
+                or not order.get("order_id")):
+            raise RuntimeError("Missing broker confirmation of zero-fill rejection")
+        now = datetime.now(timezone.utc)
+        with get_db() as db:
+            trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
+            if (trade.status != "entry_pending" or trade.strategy_run_id != self.run_id
+                    or trade.user_id != self.user_id or trade.strategy_key != KEY or trade.mode != "live"
+                    or trade.option_symbol != order["tradingsymbol"] or trade.quantity != int(order["quantity"])
+                    or trade.entry_order_id or trade.entry_confirmed_at or trade.entry_premium is not None
+                    or trade.protection_order_id or trade.exit_order_id):
+                raise RuntimeError("Groww ORB entry changed; verify broker fills")
+            trade.entry_order_id = str(order["order_id"])
+            trade.status = "rejected"
+            trade.error_message = str(order.get("status_message") or "Broker rejected entry")[:2000]
+            trade.updated_at = now
+            db.add(StrategyEvent(strategy_run_id=self.run_id, strategy_trade_id=trade.id,
+                occurred_at=now, action="ENTRY_REJECTED", reason="broker_zero_fill",
+                details={"order_id": trade.entry_order_id, "filled_quantity": 0}))
+    def filled(self, order_id, premium, *, fallback=None):
         from trading.database import get_db
         with get_db() as db:
-            t=db.get(StrategyTrade,self.trade_id);t.entry_order_id=str(order_id) if order_id else None;t.entry_premium=premium;t.entry_confirmed_at=t.updated_at=datetime.now(timezone.utc);t.status="open"
+            t=db.get(StrategyTrade,self.trade_id,with_for_update=True)
+            if fallback:
+                record_fallback(db, t, self.run_id, fallback)
+            t.entry_order_id=str(order_id) if order_id else None;t.entry_premium=premium;t.entry_confirmed_at=t.updated_at=datetime.now(timezone.utc);t.status="open"
     def protect(self, order_id, trigger, limit):
         from trading.database import get_db
         with get_db() as db:
@@ -130,8 +156,61 @@ def quote(kite, symbol):
     row=kite.quote([symbol])[symbol]; stamp=row.get("timestamp")
     if not isinstance(stamp,datetime): raise RuntimeError("Quote timestamp missing")
     if stamp.tzinfo is None: stamp=stamp.replace(tzinfo=IST)
-    if datetime.now(IST)-stamp.astimezone(IST)>timedelta(seconds=20): raise RuntimeError("Quote is stale")
-    return Decimal(str(row["last_price"]))
+    price = Decimal(str(row["last_price"]))
+    if not -5 <= (datetime.now(IST)-stamp.astimezone(IST)).total_seconds() <= 20 or not price.is_finite() or price <= 0:
+        raise RuntimeError("Stale or invalid option quote")
+    return price
+
+def entry_funded(kite, journal, contract, quantity, estimate):
+    """Check the MIS market order itself, which can require more than LTP × size."""
+    symbol = contract["tradingsymbol"]
+    request = dict(exchange="NFO", tradingsymbol=symbol, transaction_type="BUY",
+                   variety="regular", product="MIS", order_type="MARKET",
+                   quantity=quantity, price=0, trigger_price=0)
+    try:
+        margin, = kite.order_margins([request])
+        if margin["tradingsymbol"] != symbol or margin["exchange"] != "NFO":
+            raise ValueError("Wrong margin contract")
+        total = Decimal(str(margin["total"]))
+        funds = kite.margins("equity")
+        balances = [Decimal(str(value)) for value in (
+            funds["net"], funds["available"]["cash"], funds["available"]["live_balance"])]
+        if not total.is_finite() or total <= 0 or not all(b.is_finite() for b in balances):
+            raise ValueError("Invalid margin estimate")
+    except Exception as exc:
+        log.warning("Skipping Groww ORB entry, margin check failed (%s)", type(exc).__name__)
+        journal.event("ENTRY_SKIPPED", "margin_unavailable", {"symbol": symbol})
+        return False
+    required = max(total, estimate * quantity * Decimal("1.10"))
+    available = min(balances)
+    if available >= required:
+        return True
+    raise ConfirmedInsufficientFunds(f"Insufficient margin: required {required}, available {available}")
+
+
+def enter_live(kite, contract, quantity, journal):
+    started = datetime.now(IST)
+    try:
+        order, premium = confirm(kite, contract, kite.TRANSACTION_TYPE_BUY, quantity, journal)
+    except ConfirmedInsufficientFunds:
+        raise
+    except Exception as exc:
+        rejection = rejected_mis_entry(kite, contract, quantity, started, tag=TAG)
+        if rejection is None:
+            if type(exc).__name__ == "MarginException":
+                refusal = placement_refusal(kite, contract, quantity, TAG, started, exc)
+                if refusal:
+                    raise refusal from exc
+            raise
+        refusal = rejected_funds(rejection)
+        if refusal:
+            raise refusal from exc
+        journal.rejected(rejection)
+        log.warning("Groww ORB entry rejected with zero fills, ending session")
+        return None
+    journal.filled(order, premium)
+    return premium
+
 
 def confirm(kite, contract, transaction, quantity, journal, *, exit_order=False):
     order=place_protected_market_order(kite,variety=kite.VARIETY_REGULAR,exchange="NFO",tradingsymbol=contract["tradingsymbol"],transaction_type=transaction,quantity=quantity,product=kite.PRODUCT_MIS,order_type=kite.ORDER_TYPE_MARKET,validity=kite.VALIDITY_DAY,tag=TAG)
@@ -145,6 +224,10 @@ def confirm(kite, contract, transaction, quantity, journal, *, exit_order=False)
     for _ in range(20):
         state=kite.order_history(order)[-1]
         if state["status"]=="COMPLETE" and int(state.get("filled_quantity") or 0)==quantity: return str(order),Decimal(str(state["average_price"]))
+        if not exit_order and transaction == kite.TRANSACTION_TYPE_BUY:
+            refusal = rejected_funds(state, order)
+            if refusal:
+                raise refusal
         if state["status"] in FINAL: raise RuntimeError("Broker order %s %s"%(order,state["status"]))
         time.sleep(1)
     raise RuntimeError("Broker order unconfirmed; reconcile manually")
@@ -161,7 +244,7 @@ def install_stop(kite, contract, quantity, premium, limits, journal):
 
 def close_position(kite, journal, position, spot, reason, *, live):
     """Close only the recorded lot; live exits first cancel the broker stop."""
-    if not live:
+    if not live or position.get("paper"):
         journal.exit(None,quote(kite,"NFO:"+position["contract"]["tradingsymbol"]),reason,spot); return
     from strategy_guardian import cancel_protection, finish_exit, reserve_exit, mark_reconcile
     from trading.trade_execution_lock import trade_execution_lock
@@ -213,10 +296,10 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
     # live position already has its broker-held stop; no new signal is acted
     # upon until fresh, consecutive candles can be read again.
     candle_poller=ClosedCandlePoller(minutes=1,grace_seconds=5,retry_budget_seconds=None)
-    nse=next((x for x in kite.instruments("NSE") if x.get("tradingsymbol")=="NIFTY 50"),None)
-    if not nse: raise RuntimeError("NIFTY 50 instrument token unavailable")
-    instruments=[row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
     try:
+        nse=next((x for x in kite.instruments("NSE") if x.get("tradingsymbol")=="NIFTY 50"),None)
+        if not nse: raise RuntimeError("NIFTY 50 instrument token unavailable")
+        instruments=[row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
         while datetime.now(IST).date()==today and datetime.now(IST).time()<clock_time(15,31):
             now=datetime.now(IST)
             if now.weekday()>=5 or now.time()<clock_time(9,16): time.sleep(poll_seconds);continue
@@ -245,6 +328,7 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                 # 15:26 MIS cut-off and could leave a journal row unresolved.
                 if position or not signals or bar["date"].time() >= MIS_EXIT_START: continue
                 signal=signals[0]
+                fallback = None
                 if live:
                     positions = kite.positions().get("net", [])
                     orders = kite.orders()
@@ -270,12 +354,28 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                             "quantity": quantity, "message": str(exc)})
                         log.warning("Groww ORB skipped before BUY: %s", exc)
                         continue
+                    try:
+                        if not entry_funded(kite, journal, contract, quantity, estimate):
+                            continue
+                    except ConfirmedInsufficientFunds as exc:
+                        fallback = exc
                 else:
                     contract=available_atm_option(instruments,today,signal["side"],spot)
                     quantity=int(contract["lot_size"])
-                journal.begin(signal,contract,quantity,spot)
-                if live:
-                    order,premium=confirm(kite,contract,kite.TRANSACTION_TYPE_BUY,quantity,journal);journal.filled(order,premium)
+                journal.begin(signal,contract,quantity,spot,paper=bool(fallback))
+                if live and not fallback:
+                    try:
+                        premium = enter_live(kite, contract, quantity, journal)
+                        if premium is None:
+                            journal.finish("stopped", "Broker rejected entry with zero fills")
+                            return
+                    except ConfirmedInsufficientFunds as exc:
+                        fallback = exc
+                if fallback:
+                    verify_flat(kite, contract)
+                    premium = quote(kite, "NFO:"+contract["tradingsymbol"])
+                    journal.filled(None, premium, fallback=fallback)
+                elif live:
                     try: install_stop(kite,contract,quantity,premium,limits,journal)
                     except Exception:
                         from strategy_guardian import emergency_exit
@@ -283,7 +383,7 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                         with get_db() as db: t=db.get(StrategyTrade,journal.trade_id);db.expunge(t)
                         emergency_exit(kite,t,"broker_protection_failed");raise
                 else: journal.filled(None,quote(kite,"NFO:"+contract["tradingsymbol"]))
-                position={**signal,"contract":contract}
+                position={**signal,"contract":contract,"paper":not live or bool(fallback)}
             journal.heartbeat();time.sleep(poll_seconds)
         if position: raise RuntimeError("Session ended with an open option; reconcile manually")
         journal.finish("completed")

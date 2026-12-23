@@ -3,6 +3,7 @@ from datetime import datetime,timezone,date
 from decimal import Decimal
 from sqlalchemy import select,func
 
+from trading.funds_fallback import REASON, ConfirmedInsufficientFunds, rejected_funds, verify_flat
 from trading.strategy_order_intents import IntentJournal,StrategyExecutionState,StrategyOrderIntent,event_key
 from trading.strategy_records import StrategyRun,StrategyTrade,StrategyEvent
 from strategies.nifty_daily_ema_monthly import Settings,quote_fill,sessions_to_expiry
@@ -17,9 +18,19 @@ def aware(t):
 class ReconciliationRequired(RuntimeError): pass
 
 
+class ManualExitConfirmed(Exception):
+    """The operator closed the whole lot. End this run without another order."""
+
+
 class EntryBlocked(ValueError):
     """An expected pre-submission entry refusal; no broker effect occurred."""
 
+
+
+class InsufficientCash(EntryBlocked):
+    def __init__(self, message, contract, quantity, premium):
+        super().__init__(message)
+        self.contract, self.quantity, self.premium = contract, quantity, premium
 
 
 class Store:
@@ -85,10 +96,117 @@ class Store:
         if not state or not state['position_trade_id']:return None
         with self.factory() as db:
             t=db.get(StrategyTrade,state['position_trade_id'])
-            if t is None or (t.user_id,t.strategy_key,t.mode,t.status)!=(self.user_id,self.key,self.mode,'open'):
+            fallback = (t is not None and self.mode == 'live' and t.mode == 'paper'
+                        and t.entry_reason == REASON and not t.entry_order_id and not t.protection_order_id)
+            if t is None or (t.user_id,t.strategy_key,t.status)!=(self.user_id,self.key,'open') or (t.mode != self.mode and not fallback):
                 raise ReconciliationRequired('Checkpoint position ownership/status mismatch')
-            return dict(id=t.id,symbol=t.option_symbol,expiry=t.option_expiry,side=t.side,quantity=t.quantity,
-                        strike=str(t.option_strike),entry_premium=str(t.entry_premium))
+            return dict(id=t.id,fallback=fallback,symbol=t.option_symbol,expiry=t.option_expiry,side=t.side,quantity=t.quantity,
+                        strike=str(t.option_strike),entry_premium=str(t.entry_premium),
+                        trading_date=t.trading_date,entry_order_id=t.entry_order_id)
+
+    def paper_fill(self, pending, contract, quantity, premium, now, *, refusal=None):
+        """Keep live intents unfilled. Commit the simulated trade and checkpoint together."""
+        action = pending['action']
+        buying = action in {'entry', 'roll_entry'}
+        signal_time = datetime.fromisoformat(pending['time'])
+        key = event_key(self.user_id, self.key, self.mode, signal_time, action)
+        if self.mode != 'live' or not premium.is_finite() or premium <= 0 or quantity <= 0:
+            raise ReconciliationRequired('Invalid EMA paper fallback')
+        with self.factory() as db:
+            intent = db.scalar(select(StrategyOrderIntent).where(
+                StrategyOrderIntent.idempotency_key == key).with_for_update())
+            state = db.scalar(select(StrategyExecutionState).where(
+                StrategyExecutionState.user_id == self.user_id, StrategyExecutionState.strategy_key == self.key,
+                StrategyExecutionState.mode == self.mode).with_for_update())
+            if not state or state.pending_signal != pending or state.status not in {'idle','position_open'}:
+                raise ReconciliationRequired('EMA fallback signal changed')
+            if intent:
+                if (not buying or not refusal or intent.contract != contract or intent.quantity != quantity
+                        or intent.filled_quantity or intent.applied_at or intent.status not in
+                        {'reserved', 'submitting', 'submitted', 'uncertain'}
+                        or intent.broker_order_id not in (None, refusal.order_id)):
+                    raise ReconciliationRequired('EMA fallback conflicts with live intent')
+                intent.status = 'cancelled' if intent.status == 'reserved' else 'rejected'
+                intent.broker_order_id = refusal.order_id
+                intent.error_message = str(refusal)[:1500]
+                intent.updated_at = now
+            index = Decimal(contract['signal_index'])
+            if buying:
+                if (state.position_trade_id or db.scalar(self.unresolved_trade()) or
+                        not (refusal or (action == 'roll_entry' and pending.get('paper_roll')))):
+                    raise ReconciliationRequired('Cannot adopt a simulated EMA position')
+                number = db.scalar(select(func.count()).select_from(StrategyTrade).where(
+                    StrategyTrade.strategy_run_id == self.run_id, StrategyTrade.trading_date == now.date())) + 1
+                trade = StrategyTrade(strategy_run_id=self.run_id, user_id=self.user_id, strategy_key=self.key,
+                    strategy_version=self.version, mode='paper', trading_date=now.date(), trade_number=number,
+                    status='open', side=contract['side'], option_symbol=contract['tradingsymbol'],
+                    option_expiry=date.fromisoformat(contract['expiry']), option_strike=Decimal(contract['strike']),
+                    lot_count=1, quantity=quantity, entry_signal_time=signal_time, entry_confirmed_at=now,
+                    entry_reason=REASON, entry_index=index, entry_premium=premium,
+                    error_message='Paper fallback: ' + (str(refusal)[:1500] if refusal else 'monthly rollover'))
+                db.add(trade)
+                db.flush()
+                state.position_trade_id = trade.id
+                state.pending_signal = {}
+            else:
+                trade = db.get(StrategyTrade, state.position_trade_id, with_for_update=True)
+                if (not trade or trade.id != contract['trade_id'] or trade.quantity != quantity
+                        or trade.option_symbol != contract['tradingsymbol'] or
+                        (trade.user_id, trade.strategy_key, trade.mode, trade.status, trade.entry_reason)
+                        != (self.user_id, self.key, 'paper', 'open', REASON)):
+                    raise ReconciliationRequired('EMA paper exit ownership changed')
+                trade.exit_signal_time = signal_time
+                trade.exit_confirmed_at = trade.updated_at = now
+                trade.exit_premium, trade.exit_index = premium, index
+                trade.gross_option_pnl = (premium - trade.entry_premium) * quantity
+                trade.index_points = (index - trade.entry_index) * (1 if trade.side == 'CE' else -1)
+                trade.status = 'closed'
+                trade.exit_reason = 'monthly_roll' if action == 'roll_exit' else 'ema_reversal'
+                state.position_trade_id = None
+                state.pending_signal = dict(pending['followup'], paper_roll=True) if action == 'roll_exit' else {}
+            state.status = 'position_open' if buying else 'idle'
+            state.checkpoint_revision += 1
+            state.updated_at = now
+            db.add(StrategyEvent(strategy_run_id=self.run_id, strategy_trade_id=trade.id, occurred_at=now,
+                action='ENTRY_FILLED' if buying else 'EXIT_FILLED', reason=REASON if buying else trade.exit_reason,
+                index_price=index, details=dict(mode='paper', side=trade.side, symbol=trade.option_symbol,
+                    quantity=quantity, premium=str(premium), fill_source='quote_simulation',
+                    rejected_order_id=refusal.order_id if refusal else None)))
+
+    def record_manual_exit(self, position, fill, now):
+        with self.factory() as db:
+            state = db.scalar(select(StrategyExecutionState).where(
+                StrategyExecutionState.user_id == self.user_id, StrategyExecutionState.strategy_key == self.key,
+                StrategyExecutionState.mode == self.mode).with_for_update())
+            trade = db.get(StrategyTrade, position['id'], with_for_update=True)
+            if (self.mode != 'live' or not state or state.status != 'position_open' or state.pending_signal
+                    or not trade or state.position_trade_id != trade.id or trade.status != 'open'
+                    or (trade.user_id, trade.strategy_key, trade.mode) != (self.user_id, self.key, self.mode)
+                    or trade.option_symbol != position['symbol'] or trade.quantity != position['quantity']
+                    or trade.entry_order_id != position['entry_order_id'] or trade.exit_order_id
+                    or trade.protection_order_id or trade.trading_date != fill['time'].date()
+                    or fill['time'] > now):
+                raise ReconciliationRequired('Manual exit conflicts with checkpoint or trade')
+            claimed = db.scalar(select(StrategyTrade.id).where(
+                StrategyTrade.user_id == self.user_id, StrategyTrade.mode == 'live',
+                StrategyTrade.exit_order_id == fill['order_id']).limit(1))
+            if claimed:
+                raise ReconciliationRequired('Manual exit already attributed to a trade')
+            trade.exit_order_id = fill['order_id']
+            trade.exit_premium = fill['premium']
+            trade.exit_signal_time = trade.exit_confirmed_at = fill['time']
+            trade.exit_reason = 'manual_exit'
+            trade.gross_option_pnl = (trade.exit_premium - trade.entry_premium) * trade.quantity
+            trade.status = 'closed'
+            trade.updated_at = now
+            state.position_trade_id = None
+            state.status = 'idle'
+            state.checkpoint_revision += 1
+            state.updated_at = now
+            db.add(StrategyEvent(strategy_run_id=self.run_id, strategy_trade_id=trade.id,
+                occurred_at=fill['time'], action='EXIT_' + trade.side, reason='manual_exit',
+                details=dict(broker_order_id=trade.exit_order_id, premium=str(trade.exit_premium),
+                             quantity=trade.quantity, mode=self.mode)))
 
     def cancel_reserved(self,pending,now,reason):
         key=event_key(self.user_id,self.key,self.mode,datetime.fromisoformat(pending['time']),pending['action'])
@@ -202,7 +320,11 @@ class Executor:
         if order['status']=='COMPLETE' and filled==intent['quantity']:
             self.store.journal.confirmed_fill(key,filled_quantity=filled,average_price=order['average_price'])
             self.store.apply_fill(key,now)
-        elif order['status'] in {'REJECTED','CANCELLED'} and filled==0:
+        elif order['status'] in {'REJECTED','CANCELLED'} and order.get('filled_quantity') == 0:
+            refusal = rejected_funds(order)
+            if refusal and self.store.mode == 'live' and intent['action'] in {'entry','roll_entry'}:
+                self.fallback_rejection(intent, refusal, now)
+                return
             self.store.reject(key,str(order.get('status_message') or order['status']),now)
             if intent['action'] == 'entry' and 'limit price protection' in str(order.get('status_message')).lower():
                 return
@@ -211,7 +333,21 @@ class Executor:
             self.store.journal.uncertain(key,'Pending or partial broker fill; reconcile, never resubmit')
             raise ReconciliationRequired('Order is not fully filled; strategy halted for reconciliation')
 
-    def select_contract(self,side,now):
+    def fallback_rejection(self, intent, refusal, now):
+        pending = self.store.state()['pending_signal']
+        if (not pending or pending['action'] != intent['action'] or
+                event_key(self.store.user_id, self.store.key, self.store.mode,
+                          datetime.fromisoformat(pending['time']), pending['action']) != intent['idempotency_key']):
+            raise ReconciliationRequired('Unmatched EMA rejection')
+        if now > datetime.fromisoformat(pending['deadline']):
+            self.store.reject(intent['idempotency_key'], str(refusal), now)
+            return
+        c, qty = intent['contract'], intent['quantity']
+        verify_flat(self.broker.kite, c)
+        price = self.broker.premium(c, qty, True, now, self.settings)
+        self.store.paper_fill(pending, c, qty, price, now, refusal=refusal)
+
+    def select_contract(self,side,now,*,paper_roll=False):
         spot=self.broker.spot(now)
         expiries=sorted({i['expiry'] for i in self.instruments if i.get('name')=='NIFTY' and i.get('instrument_type')=='FUT'
             and i.get('expiry') and i['expiry']>=now.date()
@@ -225,7 +361,8 @@ class Executor:
             contract={'tradingsymbol':c['tradingsymbol'],'expiry':str(expiry),'strike':str(c['strike']),
                       'side':side,'lot_size':quantity,'tick_size':str(c.get('tick_size') or '0.05'),'exchange':'NFO','product':'NRML','signal_index':str(spot)}
             try:
-                self.broker.check_entry(contract,quantity,now,self.settings)
+                if not paper_roll:
+                    self.broker.check_entry(contract,quantity,now,self.settings)
             except ValueError as exc:
                 # The approved premium cap is a deliberate no-entry outcome,
                 # not a runner fault.  Keep other quote/data validation errors
@@ -248,10 +385,29 @@ class Executor:
         if intent and intent['status'] in {'submitting','submitted','uncertain'}:self.reconcile(key,now);return
         if intent and intent['status'] in {'rejected','cancelled'}:
             self.store.cancel_reserved(pending,now,'terminal_intent');return
+        if self.store.mode == 'live' and action in {'exit', 'roll_exit'}:
+            position = self.store.position()
+            if position and position.get('fallback'):
+                if intent or position['expiry'] < now.date():
+                    raise ReconciliationRequired('Unexpected live intent or expired paper option')
+                c = dict(tradingsymbol=position['symbol'], trade_id=position['id'],
+                         signal_index=str(self.broker.spot(now)))
+                price = self.broker.premium(c, position['quantity'], False, now, self.settings)
+                self.store.paper_fill(pending, c, position['quantity'], price, now)
+                return
         if not intent:
             if action in {'entry','roll_entry'}:
                 try:
+                    if action == 'roll_entry' and pending.get('paper_roll'):
+                        contract, quantity = self.select_contract(pending['side'], now, paper_roll=True)
+                        price = self.broker.premium(contract, quantity, True, now, self.settings)
+                        self.store.paper_fill(pending, contract, quantity, price, now)
+                        return
                     contract,quantity=self.select_contract(pending['side'],now)
+                except InsufficientCash as exc:
+                    self.store.paper_fill(pending, exc.contract, exc.quantity, exc.premium, now,
+                                          refusal=ConfirmedInsufficientFunds(exc))
+                    return
                 except EntryBlocked as exc:
                     self.store.cancel_reserved(pending,now,str(exc))
                     self.store.event('ENTRY_BLOCKED','pre_submission_guard',{'message':str(exc)},now)
@@ -271,6 +427,10 @@ class Executor:
         if buying:
             try:
                 self.broker.check_entry(intent['contract'],intent['quantity'],now,self.settings)
+            except InsufficientCash as exc:
+                self.store.paper_fill(pending, exc.contract, exc.quantity, exc.premium, now,
+                                      refusal=ConfirmedInsufficientFunds(exc))
+                return
             except EntryBlocked as exc:
                 self.store.cancel_reserved(pending,now,str(exc))
                 self.store.event('ENTRY_BLOCKED','pre_submission_guard',{'message':str(exc)},now)
@@ -292,6 +452,11 @@ class Executor:
             from kiteconnect.exceptions import InputException, OrderException
             try:
                 order_id=self.broker.submit(intent['contract'],'BUY' if buying else 'SELL',intent['quantity'],intent['client_tag'],now)
+            except ConfirmedInsufficientFunds as exc:
+                if not buying or self.store.mode != 'live':
+                    raise
+                self.fallback_rejection(intent, exc, now)
+                return
             except (InputException, OrderException, EntryBlocked) as exc:
                 if action != 'entry' or not (isinstance(exc, EntryBlocked) or
                         'higher than the current limit price protection' in str(exc).lower()):

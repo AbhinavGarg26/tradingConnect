@@ -7,7 +7,7 @@ from datetime import date,datetime,timedelta
 from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from sqlalchemy import create_engine,Integer,JSON,select,func
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.dialects.postgresql import JSONB
@@ -172,6 +172,51 @@ class ExecutionRecoveryTests(unittest.TestCase):
         with self.assertRaises(ReconciliationRequired):self.worker.step(signal(later,exit=True,valid=False),later)
         self.assertEqual(1,len(self.broker.sent))
         self.assertEqual('open',self.trades()[0][1])
+
+    def test_quick_exit_requires_exact_broker_round_trip_and_stops_run(self):
+        from trading.ema_broker import KiteBroker
+        from trading.ema_execution import ManualExitConfirmed
+        store = Store(self.factory, 1, 'test_ema', 'v1', 'live', self.config)
+        store.start(self.now)
+        worker = Worker(Executor(store, self.broker, catalog(), lambda d: d.weekday() < 5), 'CE')
+        worker.step(signal(self.now, enter=True), self.now)
+        buy = dict(self.broker.sent[0], exchange_timestamp=self.now.replace(tzinfo=None))
+        later = self.now + timedelta(minutes=5)
+        sell = dict(buy, order_id='quick', tag='[quick_exit]', transaction_type='SELL',
+                    average_price=95.25, exchange_timestamp=later.replace(tzinfo=None))
+        kite = Mock()
+        flat = dict(exchange='NFO', tradingsymbol=buy['tradingsymbol'], product='NRML',
+                    quantity=0, day_buy_quantity=65, day_sell_quantity=65)
+        worker.executor.broker = KiteBroker(kite, store)
+        snap = signal(later, enter=True)
+        for net, orders in [
+            ([], [buy, sell]), ([flat], [buy, sell, sell]), ([flat], [buy, dict(sell, tag='other')]),
+            ([flat], [dict(buy, order_id='other'), sell]), ([flat], [buy, dict(sell, filled_quantity=5)]),
+            ([dict(flat, day_buy_quantity=130)], [buy, sell]), ([flat], [buy, dict(sell, product='MIS')]),
+            ([flat], [buy, dict(sell, status='CANCELLED')]), ([flat], [buy, dict(sell, average_price=0)]),
+        ]:
+            kite.positions.return_value = {'net': net}
+            kite.orders.return_value = orders
+            with self.assertRaises(ReconciliationRequired):
+                worker.step(snap, later)
+            self.assertIsNotNone(store.position())
+        kite.orders.return_value = [sell, buy]
+        with patch('trading.ema_execution.StrategyEvent', side_effect=RuntimeError('event failed')):
+            with self.assertRaisesRegex(RuntimeError, 'event failed'):
+                worker.step(snap, later)
+        self.assertIsNotNone(store.position())
+        with self.assertRaises(ManualExitConfirmed):
+            worker.step(snap, later)
+        self.assertIsNone(store.position())
+        self.assertEqual(store.state()['status'], 'idle')
+        with self.factory() as db:
+            trade = db.scalar(select(StrategyTrade))
+            self.assertEqual((trade.status, trade.exit_reason, trade.exit_order_id, trade.gross_option_pnl),
+                             ('closed', 'manual_exit', 'quick', Decimal('-308.75')))
+            self.assertEqual(db.scalar(select(func.count()).select_from(StrategyEvent).where(
+                StrategyEvent.reason == 'manual_exit')), 1)
+        kite.place_order.assert_not_called()
+        self.assertEqual(len(self.broker.sent), 1)
 
     def test_application_transaction_rolls_back_before_marker_then_recovers(self):
         original=self.store.apply_fill

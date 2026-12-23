@@ -17,10 +17,10 @@ class ProfitLockJournal:
         self.mode = "live" if live else "paper"
         self.trade_id = None
         with factory() as db:
-            unresolved = db.scalar(select(StrategyTrade).where(
+            unresolved = db.scalar(select(StrategyTrade).join(StrategyRun, StrategyRun.id == StrategyTrade.strategy_run_id).where(
                 StrategyTrade.user_id == user_id,
                 StrategyTrade.strategy_key == KEY,
-                StrategyTrade.mode == self.mode,
+                StrategyRun.mode == self.mode,
                 StrategyTrade.status.in_(["open", "entry_pending", "exit_pending", "reconcile"]),
             ).order_by(StrategyTrade.id.desc()).limit(1))
             running = db.scalar(select(StrategyRun).where(
@@ -132,15 +132,18 @@ class ProfitLockJournal:
             trade.updated_at = datetime.now(timezone.utc)
         self.event("ORDER_SUBMITTED", "exit" if exit_order else "entry", details={"order_id": order_id})
 
-    def entry_filled(self, order_id, premium, stop):
+    def entry_filled(self, order_id, premium, stop, *, fallback=None):
         now = datetime.now(timezone.utc)
         with self.factory() as db:
             trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
             if trade.status != "entry_pending": raise RuntimeError("Entry ownership changed")
+            if fallback:
+                from trading.funds_fallback import record_fallback
+                record_fallback(db, trade, self.run_id, fallback)
             trade.entry_order_id = str(order_id) if order_id else None
             trade.entry_premium = premium; trade.initial_stop = trade.current_stop = stop
             trade.entry_confirmed_at = now; trade.status = "open"; trade.updated_at = now
-        self.event("ENTRY_FILLED", "broker" if self.mode == "live" else "paper_quote",
+        self.event("ENTRY_FILLED", "broker" if self.mode == "live" and not fallback else "paper_quote",
                    details={"premium": premium, "stop": stop})
 
     def protection_submitted(self, order_id, trigger, limit):

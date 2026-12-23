@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from kiteconnect.exceptions import NetworkException, TokenException
 
-from market.kite_orders import place_protected_market_order
+from market.kite_orders import place_protected_market_order, rejected_mis_entry
 from market.candle_polling import ClosedCandlePoller
 from market.database_candles import read_completed_15m, CandleNotReady
 from strategies.nifty_15m_breakout import Bar, Decision, Nifty15mBreakout
@@ -134,29 +134,7 @@ def ensure_strategy_lot_available(kite, contract, quantity):
 
 
 def rejected_breakout_entry(kite, contract, quantity, started):
-    """Resolve a lost acknowledgement only from one matching, unfilled broker rejection."""
-    matches = []
-    for order in kite.orders():
-        stamp = order.get("order_timestamp")
-        if not isinstance(stamp, datetime):
-            continue
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=IST)
-        if (stamp >= started.replace(microsecond=0)
-                and order.get("tag") == "NIFTY15BREAKOUT"
-                and order.get("exchange") == "NFO" and order.get("product") == "MIS"
-                and order.get("transaction_type") == "BUY"
-                and order.get("tradingsymbol") == contract["tradingsymbol"]
-                and int(order.get("quantity") or 0) == quantity):
-            matches.append(order)
-    if len(matches) == 1:
-        order = matches[0]
-        # Kite can keep the entire unexecuted quantity in pending_quantity
-        # on a terminal REJECTED order. Only the explicit fill count matters.
-        if (order.get("status") == "REJECTED" and order.get("filled_quantity") == 0
-                and order.get("order_id")):
-            return order
-    return None
+    return rejected_mis_entry(kite, contract, quantity, started, tag="NIFTY15BREAKOUT")
 
 
 def confirmed_order(kite, contract, transaction, quantity, *, on_placed=None):
@@ -182,6 +160,11 @@ def confirmed_order(kite, contract, transaction, quantity, *, on_placed=None):
                 raise RuntimeError(f"Order {order_id} has an unexpected filled quantity")
             return order_id, average_price
         if status in {"REJECTED", "CANCELLED"}:
+            if transaction == kite.TRANSACTION_TYPE_BUY:
+                from trading.funds_fallback import rejected_funds
+                refusal = rejected_funds(history[-1], order_id)
+                if refusal:
+                    raise refusal
             raise RuntimeError(f"Order {order_id} {status}: {history[-1].get('status_message')}")
         time.sleep(1)
     raise RuntimeError(f"Order {order_id} unconfirmed; inspect Kite orders before restarting")
@@ -241,6 +224,8 @@ def run(kite, *, user_id, live=False, poll_seconds=5, max_risk_points=30,
 
 def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=30,
                  runtime_monitor=None):
+    from trading.funds_fallback import ConfirmedInsufficientFunds, placement_refusal, rejected_funds, verify_flat
+    from trading.reference_live_execution import fresh_price
     instruments = None
     strategy = Nifty15mBreakout(max_risk_points=max_risk_points)
     last_time = None
@@ -251,6 +236,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
         user_id = recorder.user_id
     contract = None
     position_date = None
+    paper_position = not live
     today = datetime.now(IST).date()
     if live:
         pending = [o for o in kite.orders()
@@ -271,7 +257,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
             instruments = [row for row in kite.instruments("NFO") if row.get("name") == "NIFTY"]
             expiry = next_week_expiry(instruments, today)
             log.info("NIFTY database candles; next-week expiry=%s; mode=%s", expiry, "LIVE" if live else "PAPER")
-        if live and strategy.position and recorder.trade_id:
+        if not paper_position and strategy.position and recorder.trade_id:
             from trading.database import get_db
             from trading.strategy_records import StrategyTrade
             with get_db() as db:
@@ -389,6 +375,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                         contract = None
                         continue
                 log.info("Selected %s quantity=%s", contract["tradingsymbol"], quantity)
+                paper_position = not live
                 recorder.begin_trade(decision, contract, quantity, strategy.entry_count + rejected_entries)
                 if live:
                     started = datetime.now(IST)
@@ -397,20 +384,31 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                             kite, contract, kite.TRANSACTION_TYPE_BUY, quantity,
                             on_placed=lambda order_id: recorder.order_submitted(order_id, exit_order=False))
                     except Exception as exc:
-                        rejection = rejected_breakout_entry(kite, contract, quantity, started)
-                        if not rejection:
-                            raise
-                        recorder.entry_rejected(rejection["order_id"], rejection.get("status_message") or str(exc))
-                        log.warning("Breakout entry rejected with zero fills: %s", exc)
-                        rejected_entries += 1
-                        strategy = state_before_bar
-                        strategy.previous = bar
-                        # Keep the daily four-reservation cap. Do not replay this signal.
-                        strategy.max_trades_per_day -= 1
-                        contract = None
-                        continue
-                    recorder.entry_filled(order_id, premium)
-                    if limits.stop_mode == "broker_stop_limit":
+                        refusal = exc if isinstance(exc, ConfirmedInsufficientFunds) else None
+                        if not refusal:
+                            rejection = rejected_breakout_entry(kite, contract, quantity, started)
+                            if rejection:
+                                refusal = rejected_funds(rejection)
+                            elif type(exc).__name__ == "MarginException":
+                                refusal = placement_refusal(kite, contract, quantity, "NIFTY15BREAKOUT", started, exc)
+                            if not refusal:
+                                if not rejection:
+                                    raise
+                                recorder.entry_rejected(rejection["order_id"], rejection.get("status_message") or str(exc))
+                                log.warning("Breakout entry rejected with zero fills: %s", exc)
+                                rejected_entries += 1
+                                strategy = state_before_bar
+                                strategy.previous = bar
+                                strategy.max_trades_per_day -= 1
+                                contract = None
+                                continue
+                        verify_flat(kite, contract)
+                        premium = fresh_price(kite, "NFO:" + contract["tradingsymbol"], datetime.now(IST))
+                        recorder.entry_filled(None, premium, fallback=refusal)
+                        paper_position = True
+                    else:
+                        recorder.entry_filled(order_id, premium)
+                    if not paper_position and limits.stop_mode == "broker_stop_limit":
                         try:
                             place_broker_stop(kite, contract, quantity, premium,
                                               limits, recorder)
@@ -424,7 +422,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                             emergency_exit(kite, trade, "broker_protection_failed")
                             raise RuntimeError("Broker protection failed after buy; "
                                                "emergency exit attempted") from exc
-                    if premium * quantity > limits.amount_allocated:
+                    if not paper_position and premium * quantity > limits.amount_allocated:
                         from strategy_guardian import emergency_exit
                         from trading.database import get_db
                         from trading.strategy_records import StrategyTrade
@@ -435,7 +433,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                         raise RuntimeError("Actual option fill exceeded allocated capital; "
                                            "emergency exit attempted")
                 if runtime_monitor:
-                    runtime_monitor.success(f"{decision.action} {contract['tradingsymbol']} filled" if live
+                    runtime_monitor.success(f"{decision.action} {contract['tradingsymbol']} filled" if not paper_position
                                             else f"{decision.action} paper signal recorded")
                 position_date = today
             else:
@@ -443,10 +441,10 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                     raise RuntimeError("No matching option position; reconcile manually")
                 from contextlib import nullcontext
                 from trading.trade_execution_lock import trade_execution_lock
-                with (trade_execution_lock(recorder.trade_id) if live else nullcontext(True)) as acquired:
+                with (trade_execution_lock(recorder.trade_id) if not paper_position else nullcontext(True)) as acquired:
                     if not acquired:
                         raise RuntimeError("Guardian owns exit; verify completion")
-                    if live:
+                    if not paper_position:
                         from strategy_guardian import cancel_protection, finish_exit
                         from trading.database import get_db
                         from trading.strategy_records import StrategyTrade
@@ -462,12 +460,15 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                             raise RuntimeError("Broker stop filled before strategy exit; "
                                                "runner stopped to avoid duplicate order")
                     recorder.exit_intent(decision)
-                    if live:
+                    if not paper_position:
                         ensure_strategy_lot_available(kite, contract, int(contract["lot_size"]))
                         order_id, premium = confirmed_order(
                             kite, contract, kite.TRANSACTION_TYPE_SELL, int(contract["lot_size"]),
                             on_placed=lambda order_id: recorder.order_submitted(order_id, exit_order=True))
                         recorder.exit_filled(order_id, premium)
+                    elif live:
+                        premium = fresh_price(kite, "NFO:" + contract["tradingsymbol"], datetime.now(IST))
+                        recorder.exit_filled(None, premium)
                     else:
                         recorder.paper_exit_complete()
                 if runtime_monitor:

@@ -1,6 +1,6 @@
 from datetime import date
 
-from instrument_catalog import catalog_values
+from database.records_validation.instrument_catalog import catalog_values
 
 
 def test_catalog_values_maps_kite_master_record():

@@ -9,7 +9,8 @@ try:
 except ImportError:
     pytest.skip("Live runner tests require the production SQLAlchemy 2 runtime", allow_module_level=True)
 
-from nifty_noise_area_live import (EntryRejectedBeforeSubmission, allocated_quantity,
+from trading.funds_fallback import ConfirmedInsufficientFunds
+from nifty_noise_area_live import (allocated_quantity,
                                    available_entry_funds, confirmed_order, protection_is_active,
                                    sl_limit_retry_price, startup_allowed)
 from strategies.nifty_opening_range import IST
@@ -78,7 +79,8 @@ def test_insufficient_funds_rejection_is_known_not_submitted():
     kite = Mock(); kite.VARIETY_REGULAR = "regular"; kite.PRODUCT_MIS = "MIS"
     kite.ORDER_TYPE_MARKET = "MARKET"; kite.VALIDITY_DAY = "DAY"
     kite.TRANSACTION_TYPE_BUY = "BUY"
-    kite.place_order.side_effect = RuntimeError("Insufficient funds in account")
-    with pytest.raises(EntryRejectedBeforeSubmission):
+    kite.orders.return_value = []
+    kite.place_order.side_effect = type("MarginException", (Exception,), {})("Insufficient funds in account")
+    with pytest.raises(ConfirmedInsufficientFunds):
         confirmed_order(kite, {"tradingsymbol": "NIFTYPE"}, "BUY", 65, Mock())
     kite.place_order.assert_called_once()

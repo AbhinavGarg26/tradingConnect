@@ -17,6 +17,8 @@ from nifty_15m_env import load_nifty_environment
 load_nifty_environment()
 
 from market.database_candles import MinuteFeed, _local
+from trading.funds_fallback import (ConfirmedInsufficientFunds, placement_refusal, rejected_funds,
+                                    record_fallback, verify_flat)
 from market.kite_orders import place_protected_market_order
 from strategies.nifty_noise_area import KEY, VERSION, LOOKBACK, NoiseAreaMomentum, NoiseSignal
 from strategies.nifty_opening_range import IST, current_atm_option
@@ -26,10 +28,6 @@ log = logging.getLogger(__name__)
 TAG = "NIFTYNOISEV1"
 _SL_MINIMUM_LIMIT = re.compile(r"increasing the limit price above Rs\.\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 ENTRY_COST_BUFFER = Decimal("1.10")
-
-
-class EntryRejectedBeforeSubmission(RuntimeError):
-    """The broker explicitly rejected a BUY before returning an order id."""
 
 
 def sl_limit_retry_price(message, trigger, tick_size):
@@ -121,6 +119,7 @@ def load_history(factory, today):
 def confirmed_order(kite, contract, transaction, quantity, journal, *, sleep_fn=sleeping.sleep):
     journal.event("ORDER_INTENT", transaction=transaction,
                   symbol=contract["tradingsymbol"], quantity=quantity)
+    started = datetime.now(IST)
     try:
         order_id = place_protected_market_order(
             kite, variety=kite.VARIETY_REGULAR, exchange="NFO",
@@ -128,13 +127,10 @@ def confirmed_order(kite, contract, transaction, quantity, journal, *, sleep_fn=
             quantity=quantity, product=kite.PRODUCT_MIS, order_type=kite.ORDER_TYPE_MARKET,
             validity=kite.VALIDITY_DAY, tag=getattr(journal, "order_tag", TAG))
     except Exception as exc:
-        # A balance/margin rejection is broker evidence that this BUY was not
-        # accepted. Transport failures still remain uncertain and reconcile.
-        message = str(exc).lower()
-        if (transaction == kite.TRANSACTION_TYPE_BUY and any(term in message for term in
-                ("insufficient fund", "insufficient balance", "insufficient margin", "margin required"))):
-            raise EntryRejectedBeforeSubmission(
-                "Broker rejected BUY before submission because of insufficient funds/margin") from exc
+        if transaction == kite.TRANSACTION_TYPE_BUY:
+            refusal = placement_refusal(kite, contract, quantity, getattr(journal, "order_tag", TAG), started, exc)
+            if refusal:
+                raise refusal from exc
         raise UncertainOrder("Order submission outcome is unknown; reconcile manually") from exc
     journal.event("ORDER_SUBMITTED", order_id=str(order_id), transaction=transaction)
     for _ in range(20):
@@ -148,6 +144,10 @@ def confirmed_order(kite, contract, transaction, quantity, journal, *, sleep_fn=
                 raise UncertainOrder("Unexpected broker fill; reconcile manually")
             return str(order_id), price
         if state["status"] in {"REJECTED", "CANCELLED"}:
+            if transaction == kite.TRANSACTION_TYPE_BUY:
+                refusal = rejected_funds(state, order_id)
+                if refusal:
+                    raise refusal
             raise UncertainOrder(f"Order reached {state['status']}; reconcile before retry")
         sleep_fn(1)
     raise UncertainOrder("Order remains unresolved; no automatic retry")
@@ -196,14 +196,14 @@ class Journal:
                 occurred_at=now, action=action, reason=str(details.get("reason", action.lower())),
                 details={k: str(v) for k, v in details.items()}))
 
-    def reserve_entry(self, signal, contract, quantity):
+    def reserve_entry(self, signal, contract, quantity, *, paper=False):
         from trading.strategy_records import StrategyTrade
         with self.factory() as db:
             existing = list(db.scalars(select(StrategyTrade.id).where(
                 StrategyTrade.user_id == self.user_id, StrategyTrade.strategy_key == self.key,
-                StrategyTrade.mode == self.mode, StrategyTrade.trading_date == self.today)))
+                StrategyTrade.strategy_run_id == self.run_id, StrategyTrade.trading_date == self.today)))
             trade = StrategyTrade(strategy_run_id=self.run_id, user_id=self.user_id,
-                strategy_key=self.key, strategy_version=self.version, mode=self.mode,
+                strategy_key=self.key, strategy_version=self.version, mode="paper" if paper else self.mode,
                 trading_date=self.today, trade_number=len(existing) + 1,
                 status="entry_pending", side=signal.action[-2:], option_symbol=contract["tradingsymbol"],
                 option_expiry=contract["expiry"], option_strike=contract["strike"], lot_count=1,
@@ -213,28 +213,15 @@ class Journal:
             db.add(trade); db.flush(); self.trade_id = trade.id
         self.event("ENTRY_RESERVED", side=signal.action[-2:], symbol=contract["tradingsymbol"], quantity=quantity)
 
-    def entry_filled(self, order_id, premium):
+    def entry_filled(self, order_id, premium, *, fallback=None):
         from trading.strategy_records import StrategyTrade
         with self.factory() as db:
             trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
             if trade.status != "entry_pending": raise RuntimeError("Entry reservation changed")
+            if fallback:
+                record_fallback(db, trade, self.run_id, fallback)
             trade.status = "open"; trade.entry_order_id = order_id; trade.entry_premium = premium
             trade.entry_confirmed_at = datetime.now(timezone.utc)
-
-    def entry_rejected(self, reason):
-        """Close a reservation only after a definitive pre-submission rejection."""
-        from trading.strategy_records import StrategyTrade
-        with self.factory() as db:
-            trade = db.get(StrategyTrade, self.trade_id, with_for_update=True)
-            if trade.status != "entry_pending": raise RuntimeError("Entry reservation changed")
-            trade.status = "closed"
-            trade.exit_reason = "entry_not_submitted"
-            trade.gross_option_pnl = Decimal("0")
-            trade.index_points = Decimal("0")
-            trade.error_message = reason
-            trade.updated_at = datetime.now(timezone.utc)
-        self.event("ENTRY_REJECTED", reason=reason)
-        self.trade_id = None
 
     def exit_intent(self, signal):
         from trading.strategy_records import StrategyTrade
@@ -320,6 +307,7 @@ class Executor:
                 raise RuntimeError("Selected option contract is occupied")
         premium = fresh_price(self.kite, "NFO:" + contract["tradingsymbol"], datetime.now(IST))
         limits = None
+        fallback = None
         if self.live:
             from trading.strategy_risk import check_new_entry
             # Validate the common live-entry guards before reading balance or
@@ -330,13 +318,13 @@ class Executor:
             if self.single_lot and quantity:
                 quantity = lot_size
             if not quantity:
-                log.info("Noise Area entry skipped: insufficient allocation or available funds for one lot")
-                engine.reject()
-                return False
+                # The one-lot strategy allocation and risk checks already passed.
+                quantity = lot_size
+                fallback = ConfirmedInsufficientFunds("Available balance cannot fund one lot")
             limits = check_new_entry(self.user_id, self.key, datetime.now(IST).date(), premium, quantity)
         else:
             quantity = lot_size
-        if self.live and self.key == KEY:
+        if self.live and not fallback and self.key == KEY:
             from trading.entry_protection import protective_prices
             from trading.strategy_risk import RiskBlocked
             try:
@@ -360,21 +348,29 @@ class Executor:
                 self.journal.event("ENTRY_SKIPPED", reason="contract_became_occupied")
                 engine.reject()
                 return False
-        self.journal.reserve_entry(signal, contract, quantity)
+        if fallback:
+            verify_flat(self.kite, contract)
+        if fallback:
+            self.journal.reserve_entry(signal, contract, quantity, paper=True)
+        else:
+            self.journal.reserve_entry(signal, contract, quantity)
         order_id = None
-        if self.live:
+        if self.live and not fallback:
             try:
                 order_id, premium = confirmed_order(self.kite, contract, self.kite.TRANSACTION_TYPE_BUY,
                                                     quantity, self.journal)
-            except EntryRejectedBeforeSubmission as exc:
-                self.journal.entry_rejected(str(exc))
-                engine.reject()
-                return False
-        self.journal.entry_filled(order_id, premium)
+            except ConfirmedInsufficientFunds as exc:
+                verify_flat(self.kite, contract)
+                fallback = exc
+                premium = fresh_price(self.kite, "NFO:" + contract["tradingsymbol"], datetime.now(IST))
+        if fallback:
+            self.journal.entry_filled(None, premium, fallback=fallback)
+        else:
+            self.journal.entry_filled(order_id, premium)
         self.position = {"contract": contract, "quantity": quantity, "premium": premium,
-                         "protection": None}
+                         "protection": None, "paper": not self.live or bool(fallback)}
         engine.confirm_entry()
-        if self.live:
+        if not self.position["paper"]:
             from trading.strategy_risk import stop_limit_prices
             protection = None
             try:
@@ -429,7 +425,7 @@ class Executor:
         return True
 
     def exit(self, signal, engine):
-        if not self.live or not isinstance(self.journal, Journal):
+        if not self.live or (self.position and self.position["paper"]) or not isinstance(self.journal, Journal):
             return self._exit_owned(signal, engine)
         from trading.trade_execution_lock import trade_execution_lock
         from trading.strategy_records import StrategyTrade
@@ -448,7 +444,7 @@ class Executor:
         if not self.position: raise RuntimeError("No owned strategy position")
         contract = self.position["contract"]; quantity = self.position["quantity"]
         self.journal.exit_intent(signal)
-        if self.live:
+        if self.live and not self.position["paper"]:
             if contract_quantity(self.kite, contract) != quantity:
                 raise UncertainOrder("Broker position differs from strategy ownership")
             protection = self.position["protection"]

@@ -6,6 +6,7 @@ from datetime import datetime
 from decimal import Decimal, ROUND_CEILING
 
 from strategies.nifty_opening_range import current_atm_option
+from trading.funds_fallback import ConfirmedInsufficientFunds, verify_flat
 from trading.one_direction_profit_lock_journal import KEY
 from trading.reference_live_execution import (
     FINAL, UncertainOrder, assert_no_contract_orders, confirm_market_order,
@@ -142,14 +143,15 @@ class ProfitLockExecutor:
         contract = next((item for item in self.instruments
                          if item.get("tradingsymbol") == trade.option_symbol), None)
         if contract is None: raise UncertainOrder("Persisted option contract is no longer listed")
+        paper = not self.live or trade.mode == "paper"
         if trade.status == "exit_pending":
-            if not self.live: raise UncertainOrder("Paper exit was interrupted; reconcile recorded quote")
+            if paper: raise UncertainOrder("Paper exit was interrupted; reconcile recorded quote")
             return None  # Guardian owns live pending-exit recovery.
         if trade.status not in {"open", "entry_pending"}:
             raise UncertainOrder(f"Unexpected persisted trade status {trade.status}")
         if trade.status == "entry_pending":
             raise UncertainOrder("Interrupted entry requires broker reconciliation")
-        if self.live:
+        if not paper:
             quantity = contract_quantity(self.kite, contract)
             if quantity != trade.quantity: raise UncertainOrder("Broker quantity differs from durable journal")
             state = stop_state(self.kite, trade.protection_order_id) if trade.protection_order_id else {}
@@ -158,7 +160,7 @@ class ProfitLockExecutor:
         self.position = ProfitPosition(
             contract, trade.quantity, Decimal(trade.entry_premium),
             Decimal(str(runtime.get("peak", trade.entry_premium))), Decimal(trade.current_stop),
-            self.live is False,
+            paper,
         )
         return self.position
 
@@ -189,11 +191,19 @@ class ProfitLockExecutor:
                 return None
         self.journal.reserve_entry(side, snapshot, contract, quantity, premium)
         order_id = None
+        fallback = None
         if self.live:
-            order_id, premium = confirm_market_order(
-                self.kite, contract, self.kite.TRANSACTION_TYPE_BUY, quantity, self.journal,
-                tag=ENTRY_TAG,
-            )
+            try:
+                order_id, premium = confirm_market_order(
+                    self.kite, contract, self.kite.TRANSACTION_TYPE_BUY, quantity, self.journal,
+                    tag=ENTRY_TAG,
+                )
+            except ConfirmedInsufficientFunds as exc:
+                verify_flat(self.kite, contract)
+                fallback = exc
+                premium = option_book(self.kite, contract, self.now_fn())["ask"]
+                initial_stop = gate.initial_stop(premium)
+        if self.live and not fallback:
             try:
                 trigger, limit = initial_stop_prices(premium, quantity, tick, limits, gate)
             except Exception:
@@ -203,10 +213,10 @@ class ProfitLockExecutor:
                 emergency_exit(self.kite, self.journal.trade_snapshot(), "invalid_post_fill_stop")
                 raise
             initial_stop = trigger
-        self.journal.entry_filled(order_id, premium, initial_stop)
-        self.position = ProfitPosition(contract, quantity, premium, premium, initial_stop, not self.live)
+        self.journal.entry_filled(order_id, premium, initial_stop, fallback=fallback)
+        self.position = ProfitPosition(contract, quantity, premium, premium, initial_stop, not self.live or bool(fallback))
         gate.record_entry(side, snapshot)
-        if self.live:
+        if not self.position.paper:
             try:
                 with trade_execution_lock(self.journal.trade_id) as acquired:
                     if not acquired: raise UncertainOrder("Guardian owns post-fill reconciliation")
@@ -251,7 +261,7 @@ class ProfitLockExecutor:
         return pnl
 
     def synchronize(self, gate):
-        if not self.live or self.position is None: return False
+        if not self.live or self.position is None or self.position.paper is True: return False
         trade = self.journal.trade_snapshot()
         if trade.status == "closed":
             if trade.gross_option_pnl is None:
@@ -268,7 +278,7 @@ class ProfitLockExecutor:
 
     def trail_stop(self, stop, peak):
         if self.position is None or stop <= self.position.stop: return
-        if not self.live:
+        if not self.live or self.position.paper:
             self.journal.update_profit_stop(stop, peak); self.position.stop = stop; return
         from trading.strategy_risk import load_limits
         limits = load_limits(self.user_id, KEY)

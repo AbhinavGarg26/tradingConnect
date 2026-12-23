@@ -57,15 +57,18 @@ class Alerter:
 
         try:
             url  = self.TELEGRAM_URL.format(token=self.bot_token)
-            resp = httpx.post(
-                url,
-                json={"chat_id": self.chat_id, "text": message, "parse_mode": parse_mode},
-                timeout=5,
-            )
+            payload = {"chat_id": self.chat_id, "text": message, "parse_mode": parse_mode}
+            try:
+                resp = httpx.post(url, json=payload, timeout=5)
+            except (httpx.ConnectError, httpx.ConnectTimeout, ConnectionResetError):
+                # Retry a broken connection once, never an HTTP rejection.
+                resp = httpx.post(url, json=payload, timeout=5)
             resp.raise_for_status()
             return True
         except Exception as exc:
-            logger.error("Telegram send failed: %s", exc)
+            # HTTP errors may contain the bot token in the request URL.
+            logger.error("Telegram send failed: %s (status=%s)", type(exc).__name__,
+                         getattr(getattr(exc, "response", None), "status_code", None))
             return False
 
     def send_async(self, message: str) -> None:

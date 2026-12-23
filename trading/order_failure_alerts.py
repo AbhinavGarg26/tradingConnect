@@ -79,7 +79,7 @@ def notify_insufficient_cash(user_id, strategy_key, contract, quantity, premium,
         }.get(strategy_key, strategy_key)
         shortfall = max(Decimal(0), required - available)
         message = (
-            '⚠️ <b>Insufficient cash — live entry skipped</b>\n'
+            '⚠️ <b>Insufficient cash — live entry blocked</b>\n'
             f'Strategy: {escape(label)}\nBroker: Kite | Mode: LIVE\n'
             f'Contract: {escape(contract["tradingsymbol"])} | BUY {escape(contract.get("side", ""))}\n'
             f'Quantity: {quantity} units | Premium estimate: ₹{premium:,.2f}\n'
@@ -87,7 +87,7 @@ def notify_insufficient_cash(user_id, strategy_key, contract, quantity, premium,
             f'Available cash used for check: ₹{available:,.2f}\n'
             f'Required cash: ₹{required:,.2f}\nShortfall: ₹{shortfall:,.2f}\n'
             f'Time: {escape(observed_at.isoformat())}\n'
-            'No order submitted. This signal is skipped; service continues.\n'
+            'No order submitted. The strategy will attempt a paper entry.\n'
             'Insufficient-cash alerts for this strategy are muted for 5 minutes.'
         )
         notify_order_failure(user_id, 'Kite', {}, '', message=message,

@@ -7,9 +7,41 @@ from sqlalchemy import select
 from trading.strategy_order_intents import StrategyOrderIntent
 from trading.strategy_records import StrategyTrade
 from strategies.nifty_daily_ema_monthly import Settings,quote_fill
-from trading.ema_execution import ReconciliationRequired, EntryBlocked
+from trading.ema_execution import ReconciliationRequired, EntryBlocked, InsufficientCash
+from trading.funds_fallback import placement_refusal
 
 IST=ZoneInfo('Asia/Kolkata')
+
+
+def confirmed_quick_exit(position, net, orders):
+    """Require an isolated, same-session NRML round trip and an explicit flat lot."""
+    def matches(row):
+        return row.get('exchange') == 'NFO' and row.get('tradingsymbol') == position['symbol']
+
+    rows = [row for row in net if matches(row)]
+    pair = [row for row in orders if matches(row)]
+    qty = position['quantity']
+    if (len(rows) != 1 or rows[0].get('product') != 'NRML' or rows[0].get('quantity') != 0
+            or rows[0].get('day_buy_quantity') != qty or rows[0].get('day_sell_quantity') != qty
+            or len(pair) != 2 or qty <= 0):
+        return None
+    if any(o.get('status') != 'COMPLETE' or o.get('product') != 'NRML'
+           or o.get('quantity') != qty or o.get('filled_quantity') != qty
+           or not o.get('order_id') or not isinstance(o.get('exchange_timestamp'), datetime)
+           for o in pair):
+        return None
+    buy, sell = sorted(pair, key=lambda o: o['exchange_timestamp'])
+    if (buy.get('transaction_type') != 'BUY' or str(buy['order_id']) != position['entry_order_id']
+            or sell.get('transaction_type') != 'SELL' or sell.get('tag') != '[quick_exit]'
+            or sell['order_id'] == buy['order_id']):
+        return None
+    entered, exited = [stamp.astimezone(IST) if stamp.tzinfo else stamp.replace(tzinfo=IST)
+                       for stamp in (buy['exchange_timestamp'], sell['exchange_timestamp'])]
+    price = Decimal(str(sell.get('average_price') or 0))
+    if (not price.is_finite() or price <= 0 or exited <= entered
+            or entered.date() != position['trading_date'] or exited.date() != entered.date()):
+        return None
+    return dict(order_id=str(sell['order_id']), premium=price, time=exited)
 
 
 class Quotes:
@@ -34,8 +66,10 @@ class Quotes:
 
 class KiteBroker(Quotes):
     """Only the CLI's explicit user-selected live mode constructs this adapter."""
-    def _positions(self,c):
-        return [p for p in self.kite.positions().get('net',[]) if p.get('exchange')=='NFO'
+    def _positions(self,c,net=None):
+        if net is None:
+            net=self.kite.positions()['net']
+        return [p for p in net if p.get('exchange')=='NFO'
                 and p.get('tradingsymbol')==c['tradingsymbol'] and int(p.get('quantity') or 0)!=0]
 
     def _pending(self,c):
@@ -46,16 +80,18 @@ class KiteBroker(Quotes):
         price=self.premium(c,quantity,True,now,settings)
         if self._positions(c) or self._pending(c):raise ReconciliationRequired('Selected contract is already occupied or has pending orders')
         margin=self.kite.margins('equity')
-        available=margin.get('available',{})
-        cash=min(Decimal(str(margin.get('net') or 0)),Decimal(str(available.get('cash') or 0)),
-                 Decimal(str(available.get('live_balance') or 0)))
+        available=margin['available']
+        balances = [Decimal(str(v)) for v in (margin['net'], available['cash'], available['live_balance'])]
+        if not all(v.is_finite() for v in balances):
+            raise ReconciliationRequired('Invalid broker balance')
+        cash = min(balances)
         required=price*quantity+Decimal('200')
         if cash<required:
             from trading.order_failure_alerts import notify_insufficient_cash
             notify_insufficient_cash(self.store.user_id, self.store.key, c, quantity,
                                      price, cash, required, now)
-            raise EntryBlocked(f'Insufficient available cash: available={cash}, required={required} '
-                               '(option premium plus 200 charge buffer); entry skipped')
+            raise InsufficientCash(f'Insufficient available cash: available={cash}, required={required} '
+                               '(option premium plus 200 charge buffer)', c, quantity, price)
 
     def check_exit(self,c,quantity,now,settings):
         positions=self._positions(c)
@@ -66,7 +102,12 @@ class KiteBroker(Quotes):
 
     def verify_owned(self,position):
         if not position:return
-        positions=self._positions({'tradingsymbol':position['symbol']})
+        net=self.kite.positions()['net']
+        positions=self._positions({'tradingsymbol':position['symbol']},net)
+        if not positions:
+            exit_fill = confirmed_quick_exit(position, net, self.kite.orders())
+            if exit_fill:
+                return exit_fill
         if len(positions)!=1 or positions[0].get('product')!='NRML' or int(positions[0]['quantity'])!=position['quantity']:
             raise ReconciliationRequired('Broker-owned lot disappeared or changed; do not submit replacement orders')
 
@@ -84,9 +125,15 @@ class KiteBroker(Quotes):
             limit=(ask/tick).to_integral_value(rounding=ROUND_UP)*tick
             if limit>cap:raise EntryBlocked('One-lot premium exceeds explicit cap; skip without changing strike or size')
             # A buy LIMIT at the current ask bounds total paid premium.
-            return str(self.kite.place_order(variety='regular',exchange='NFO',tradingsymbol=c['tradingsymbol'],
-                transaction_type='BUY',quantity=quantity,product='NRML',order_type='LIMIT',
-                price=float(limit),validity='DAY',tag=tag))
+            try:
+                return str(self.kite.place_order(variety='regular',exchange='NFO',tradingsymbol=c['tradingsymbol'],
+                    transaction_type='BUY',quantity=quantity,product='NRML',order_type='LIMIT',
+                    price=float(limit),validity='DAY',tag=tag))
+            except Exception as exc:
+                refusal = placement_refusal(self.kite, c, quantity, tag, now, exc, product='NRML')
+                if refusal:
+                    raise refusal from exc
+                raise
         return str(place_protected_market_order(self.kite,variety='regular',exchange='NFO',
             tradingsymbol=c['tradingsymbol'],transaction_type=side,quantity=quantity,product='NRML',
             order_type='MARKET',validity='DAY',tag=tag))

@@ -143,7 +143,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             if reason:
                 pnl = executor.exit(reason, snapshot)
                 if pnl is None: sleep_fn(poll_seconds); continue
-                log.info("%s EXIT %s price=%s pnl=%s reason=%s", "LIVE" if live else "PAPER",
+                log.info("%s EXIT %s price=%s pnl=%s reason=%s", "PAPER" if position.paper else "LIVE",
                          position.contract["tradingsymbol"], ltp, pnl, reason)
                 gate.record_closed_trade(pnl)
                 if reversal and not gate.lock_reason:
@@ -169,7 +169,7 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             continue
         journal.save_state(gate.state(), {"peak": str(position.peak)})
         next_idle_beat = time.monotonic() + 30
-        log.info("%s BUY %s qty=%s premium=%s stop=%s expiry=%s", "LIVE" if live else "PAPER",
+        log.info("%s BUY %s qty=%s premium=%s stop=%s expiry=%s", "PAPER" if position.paper else "LIVE",
                  position.contract["tradingsymbol"], position.quantity, position.entry,
                  position.stop, position.contract["expiry"])
     except BaseException as exc:
