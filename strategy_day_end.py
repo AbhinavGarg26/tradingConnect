@@ -1,8 +1,7 @@
 """Backfill missing paper strategy trades for the latest trading sessions.
 
-The job is deliberately broker read-only.  It replays NIFTY index candles and
-only inserts a paper/index-proxy trade when no live or paper trade with the same
-strategy, side and entry signal already exists.  Run it after the market closes.
+The job is deliberately broker read-only. It reconstructs closed paper trades
+and estimates option fills from exact minutes when available.
 """
 from __future__ import annotations
 
@@ -12,6 +11,8 @@ from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 
 from strategies.nifty_opening_range import IST
+from day_end_option_replay import (BREAKOUT, EMA_KEYS, OPTION_SLIPPAGE_TICKS,
+                                   PROXY_NOTE, REPLAY_KEYS, price_proxies)
 
 log = logging.getLogger(__name__)
 
@@ -32,15 +33,9 @@ VERSIONS = {
 EQUITY_REPLAY_KEYS = {"smallcap_momentum_swing", "rsi_highway", "gap_up_volume_confirmed"}
 OPTION_REPLAY_KEYS = {"one_direction_profit_lock", "groww_orb"}
 RESEARCH_REPLAY_KEYS = {"one_direction_profit_lock", *EQUITY_REPLAY_KEYS}
-PROXY_NOTE = "Day-end paper index proxy; option premium was not reconstructed."
 OPTION_REPLAY_NOTE = "Day-end paper option replay from Kite minute candles; OHLC fill model with adverse slippage."
-OPTION_SLIPPAGE_TICKS = Decimal("2")
 OPTION_REPAIR_KEYS = {"nifty_30m_reference", "groww_orb"}
-EMA_INDEX_REPAIR_KEYS = {
-    "nifty_daily_ema_monthly",
-    "nifty_bearish_15m_9_21",
-    "nifty_bullish_15m_9_21",
-}
+EMA_INDEX_REPAIR_KEYS = EMA_KEYS
 
 
 def is_active(details):
@@ -241,6 +236,8 @@ def repair_closed_option_pnl(factory, kite, instruments, user_id, key, keep_date
             StrategyTrade.gross_option_pnl.is_(None),
             StrategyTrade.exit_signal_time.is_not(None))).all()
         for row in rows:
+            if row.error_message == PROXY_NOTE:
+                continue  # Handled by price_proxies after replay.
             contract = contracts.get(row.option_symbol)
             if not contract or row.quantity <= 0 or row.option_expiry != contract.get("expiry"):
                 log.warning("Option repair skipped trade %s: recorded contract unavailable", row.id)
@@ -542,17 +539,20 @@ def replay(key, minute_rows, fifteen_rows, daily_rows, keep_dates, *, kite=None,
 
 def persist(factory, user_id, key, trades, now):
     """Insert missing signals atomically; any existing mode takes precedence."""
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
     from trading.strategy_records import StrategyRun, StrategyTrade
     inserted = 0
     with factory() as db:
         missing = []
         upgraded = 0
         for trade in trades:
+            signal = StrategyTrade.entry_signal_time == trade["entry_time"]
+            if key == BREAKOUT:
+                # Replay IDs use bar start. Forward rows use the decision at bar close.
+                signal = or_(signal, StrategyTrade.entry_signal_time == trade["entry_time"] + timedelta(minutes=15))
             existing = db.scalar(select(StrategyTrade).where(
                 StrategyTrade.user_id == user_id, StrategyTrade.strategy_key == key,
-                StrategyTrade.side == trade["side"],
-                StrategyTrade.entry_signal_time == trade["entry_time"]).limit(1))
+                StrategyTrade.side == trade["side"], signal).limit(1))
             if existing is None:
                 missing.append(trade)
             elif (key in OPTION_REPLAY_KEYS and trade.get("option_replay")
@@ -780,6 +780,8 @@ def main():
     parser.add_argument("--sessions", type=int, default=10, choices=(10,), help="Fixed safety window")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--only", choices=tuple(VERSIONS))
+    parser.add_argument("--price-proxies", action="store_true",
+                        help="Only price existing closed day-end index proxies across all dates")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     from nifty_15m_env import load_nifty_environment
@@ -787,6 +789,12 @@ def main():
     from trading.database import get_db
     from trading.user_token import fetch_user_token
     from sqlalchemy import text
+    if args.price_proxies:
+        kite, user_id = fetch_user_token(log, user_id=args.user_id)
+        count = price_proxies(get_db, kite, kite.instruments("NFO"), user_id,
+                              keys={args.only} if args.only else REPLAY_KEYS, dry_run=args.dry_run)
+        log.info("Option estimates: %d (dry_run=%s)", count, args.dry_run)
+        return
     with get_db() as db:
         observations = db.execute(text("SELECT strategy_key, details FROM strategy_service_observations WHERE user_id=:uid"), {"uid": args.user_id}).all()
     active = ([args.only] if args.only else sorted(
@@ -862,6 +870,10 @@ def main():
                 count += repaired
         total += count
         log.info("%s: replayed=%d inserted=%d", key, len(trades), count)
+    if REPLAY_KEYS.intersection(active):
+        priced = price_proxies(get_db, kite, nfo_instruments, user_id, keys=active,
+                               dates=sessions, dry_run=args.dry_run)
+        log.info("Day-end option estimates: %d", priced)
     log.info("Day-end backfill complete: inserted=%d active_strategies=%d", total, len(active))
 
 

@@ -24,6 +24,21 @@ An existing live trade is never changed. A prior Profit Lock index proxy with
 the same signal is upgraded only when the exact option candles can be obtained;
 normal paper-forward trades are never overwritten.
 
+For NIFTY Breakout, 30m Reference, Fixed Profit and the three EMA strategies,
+the scheduled replay prices closed index proxies using the selected contract's
+exact one-minute candles. It checks the archive first and can request missing
+minutes from Kite for a verified, still-listed contract. Breakout executes at
+the close of the labelled 15-minute bar. Other entries use the signal minute.
+The estimate uses minute opens, except for Fixed Profit exits at minute close.
+Two adverse ticks per side are included in the premiums. Gross option P&L is
+the premium change times one exchange lot, before fees. Missing exact contract
+or minute data leaves the index result intact and option P&L unavailable.
+
+Preview only the unpriced paper replays across all dates with
+`.venv/bin/python strategy_day_end.py --user-id "$EMA_USER_ID" --price-proxies --dry-run`.
+Omit `--dry-run` to save estimates. Use `--only` to limit the strategy.
+This mode skips live reconciliation and never overwrites existing premiums.
+
 Test the report without writing first:
 
 ```sh
