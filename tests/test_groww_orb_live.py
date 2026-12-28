@@ -63,6 +63,27 @@ def test_managed_stop_becomes_a_journalled_interruption():
         raise AssertionError("managed stop must interrupt the runner")
 
 
+def test_late_login_rebuilds_range_without_trading_pre_login_signals(monkeypatch):
+    import groww_orb_live as orb
+    start = datetime(2026, 12, 28, 9, 39, 5, tzinfo=IST)
+    kite, journal, engine, clock = Mock(), Mock(), Mock(), Mock()
+    kite.instruments.side_effect = [[dict(tradingsymbol="NIFTY 50", instrument_token=1)], []]
+    clock.now.return_value = start
+    bar = dict(date=start.replace(minute=38, second=0), close=25400)
+    engine.on_bar.return_value = [dict(side="CE", stop=25300)]
+    monkeypatch.setattr(orb, "datetime", clock)
+    monkeypatch.setattr(orb, "Journal", Mock(return_value=journal))
+    monkeypatch.setattr(orb, "GrowwOrbIntraday", Mock(return_value=engine))
+    monkeypatch.setattr(orb, "completed_minute_rows", Mock(return_value=[bar]))
+    monkeypatch.setattr(orb, "time", SimpleNamespace(sleep=lambda _: setattr(clock.now, "return_value", start.replace(hour=16))))
+    orb.run(kite, 1, live=True)
+    engine.on_bar.assert_called_once_with(bar)
+    assert journal.event.call_args.args[:2] == ("ENTRY_SKIPPED", "signal_before_start")
+    journal.begin.assert_not_called()
+    kite.place_order.assert_not_called()
+    journal.finish.assert_called_once_with("completed")
+
+
 def test_orb_unfunded_entry_and_exit_stay_paper(monkeypatch):
     import groww_orb_live as orb
     stamp = datetime(2026, 12, 23, 9, 51, 6, tzinfo=IST)

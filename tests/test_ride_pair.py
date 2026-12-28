@@ -70,7 +70,8 @@ def test_paper_runner_shared_stream():
         for i in range(16):
             Clock.sec=i
             ws.on_ticks(ws,[tick(i,25014-i if i<15 else 25000)])
-        for i,p,t in [(15,80,200),(16,25011,r.TOKEN),(16,72,200),(17,25020,r.TOKEN),(18,68,200)]:
+            if i==14: ws.on_ticks(ws,[tick(i,90,201)])
+        for i,p,t in [(15,80,200),(16,25011,r.TOKEN),(16,72,200),(17,25020,r.TOKEN),(18,68,200),(29,25000,r.TOKEN),(29,92,201),(30,25000,r.TOKEN)]:
             Clock.sec=i
             ws.on_ticks(ws,[tick(i,p,t)])
     ws.connect.side_effect=connect
@@ -80,7 +81,8 @@ def test_paper_runner_shared_stream():
     assert len(broker.mock_calls)==1 and broker.instruments.called
     assert ws.subscribe.call_count==2 and ws.close.called
     data=journal.save_pair.call_args.args[0]
-    assert set(data)=={'paper_v3','paper_v5'}
+    assert set(data)=={'paper_v3','paper_v5','paper_v6a'}
+    assert data['paper_v6a']['status']=='skipped'
     assert data['paper_v3']['exit']=='72' and data['paper_v5']['exit']=='68'
     journal.finish.assert_called_once_with('completed',None)
 
@@ -128,3 +130,41 @@ def test_journal_ownership_and_copy():
     journal.save_pair(pair.snapshot())
     assert row.configuration['paper_v5']['entry']=='80'
     assert row.configuration['session_date']==str(DAY)
+
+@pytest.mark.parametrize('sign',[-1,1])
+@pytest.mark.parametrize('opposite',[99,100,None])
+def test_trio(sign,opposite):
+    pair=r.PaperTrio(DAY,(DAY,25100,24900))
+    side='PE' if sign==-1 else 'CE'
+    contracts={k:dict(side=side if k!=44 else ('CE' if sign==-1 else 'PE'),
+                      strike=25000 if k==42 else 25000+50*sign,lot=65,symbol=str(k))
+               for k in [42,43,44]}
+    def send(i,p,k=r.TOKEN):
+        pair.update([tick(i,p,k)],START+timedelta(seconds=i),contracts)
+    for i in range(15):send(i,25000+sign*(i-14))
+    send(14,100,44)
+    send(15,25000)
+    send(15,85,42)
+    for i in range(16,30):send(i,25000+sign*30)
+    if opposite:send(29,opposite,44)
+    send(30,50,44)  # next interval cannot affect decision
+    send(30,25000+sign*24)
+    v=pair.snapshot()['paper_v6a']
+    if opposite!=99:
+        assert v['status']==('skipped' if opposite else 'unavailable')
+        return
+    send(30,70,43)
+    assert pair.retained()=={42,43}
+    send(31,25000+sign*3)
+    send(32,60,43)
+    v=pair.snapshot()['paper_v6a']
+    assert v['status']=='closed' and v['entry']=='70' and v['exit']=='60'
+    assert v['symbol']=='43' and v['second_close']=='99'
+    assert pair.retained()=={42}
+    from market.opening_quotes import Recorder
+    rec=Recorder.__new__(Recorder)
+    rec.tokens={r.TOKEN:{},**contracts}
+    rec.retain=frozenset([42,43])
+    ws=Mock()
+    rec.detach(ws)
+    ws.unsubscribe.assert_called_once_with([44])

@@ -183,7 +183,7 @@ def main():
     from nifty_15m_env import load_nifty_environment
     load_nifty_environment()
     from trading.service_runtime import ServiceRuntimeMonitor
-    from trading.user_token import fetch_user_token
+    from trading.user_token import connect_strategy_session
     parser = argparse.ArgumentParser()
     parser.add_argument("--user-id", type=int, required=True)
     parser.add_argument("--check", action="store_true")
@@ -193,14 +193,16 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     monitor = ServiceRuntimeMonitor(SERVICE_NAME, log, token_alerts_during_market_session=True)
-    monitor.start("Starting paper-forward strategy")
+    monitor.user_id = args.user_id
+    monitor.start("Checking Profit Lock session")
     try:
-        kite, user_id = fetch_user_token(log, args.user_id)
+        kite, user_id = connect_strategy_session(log, args.user_id, check=args.check,
+            on_wait=lambda: monitor.degraded("Waiting for Kite login"))
         run(kite, user_id, poll_seconds=args.poll_seconds, check=args.check, live=args.live,
             option_report=args.option_report)
-        monitor.success("Paper-forward session completed")
+        monitor.success("Profit Lock session completed")
     except Exception as exc:
-        monitor.exception(exc, "Paper-forward strategy failed")
+        monitor.exception(exc, "Profit Lock strategy failed")
         raise
     finally:
         monitor.stop()

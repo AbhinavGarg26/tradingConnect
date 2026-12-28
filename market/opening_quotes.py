@@ -103,7 +103,8 @@ class Recorder:
     def detach(self, ws):
         self.disabled = True
         if self.tokens:
-            ws.unsubscribe([k for k in self.tokens if k not in (SPOT, self.retain)])
+            keep = self.retain if isinstance(self.retain, frozenset) else {self.retain}
+            ws.unsubscribe([k for k in self.tokens if k != SPOT and k not in keep])
 
     def add(self, now, tick):
         token = tick.get("instrument_token")

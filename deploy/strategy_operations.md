@@ -28,6 +28,29 @@ systemctl. Missing or >3-minute-old observations show Unknown; running rows with
 >2-minute-old heartbeats show Heartbeat stale. Mode comes from the effective
 service command and must match the expected script, preset and account.
 
+## Morning Kite login
+
+Refresh the configured account's Kite session before 09:12 IST so Opening Ride
+can subscribe before the opening ticks. If the login is missing, Opening Ride
+uses the existing token reminder and records a failure at 09:14:25 IST. A later
+login cannot recover the opening stream.
+
+The scheduled runners below reload the account's session and validate the
+read-only Kite profile every ten seconds while waiting for login.
+
+| Runner | Login deadline (IST) |
+| --- | --- |
+| Opening Ride | 09:14:25 |
+| Noise Area | 09:40 |
+| Fixed Profit, the three EMA runners, Profit Lock and Groww ORB | 09:45 |
+
+Authentication must finish before the deadline. These waits apply only to
+startup. Existing entry deadlines, broker protection, and reconciliation
+checks still apply. Groww ORB consumes earlier minutes to rebuild the range
+and skips signals that closed before the runner started. Read-only `--check`
+commands make one authentication attempt. A login timeout does not authorize
+a restart or a replay of missed orders.
+
 ## Deployment
 
 Deploy both projects, then apply the Rails migrations including

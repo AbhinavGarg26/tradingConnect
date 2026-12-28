@@ -56,7 +56,7 @@ def main():
     from nifty_15m_env import load_nifty_environment
     load_nifty_environment()
     from trading.database import get_db,engine
-    from trading.user_token import fetch_user_token
+    from trading.user_token import connect_strategy_session
     from trading.ema_execution import Store,Executor,ManualExitConfirmed
     from trading.ema_broker import KiteBroker,PaperBroker
     from trading.ema_worker import Worker
@@ -78,8 +78,8 @@ def main():
     columns={c['name']:c for c in inspector.get_columns('strategy_trades')}
     if any(not columns[k]['nullable'] for k in ('initial_stop','current_stop','target')):
         raise RuntimeError('Nullable stop/target migrations are required')
-    kite,user_id=fetch_user_token(log,user_id=args.user_id)
-    kite.profile()  # Read-only session validation. No order endpoint in --check.
+    kite,user_id=connect_strategy_session(log,args.user_id,check=args.check)
+    now=datetime.now(IST)
     from strategies.nifty_bullish_15m import KEY as BULL_KEY, VERSION as BULL_VERSION
     key,version,side={'daily_calls':(CALL_KEY,CALL_VERSION,'CE'),
                       'bearish_puts':(PUT_KEY,PUT_VERSION,'PE'),

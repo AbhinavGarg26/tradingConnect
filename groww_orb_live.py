@@ -288,7 +288,8 @@ def _interrupted(signum, frame):
     raise KeyboardInterrupt(f"Received {signal.Signals(signum).name}")
 
 def run(kite,user_id,*,live=False,poll_seconds=5):
-    today=datetime.now(IST).date(); journal=Journal(user_id,today,live); engine=GrowwOrbIntraday(); last=None; position=None
+    started=datetime.now(IST)
+    today=started.date(); journal=Journal(user_id,today,live); engine=GrowwOrbIntraday(); last=None; position=None
     # A historical-candle request on every five-second loop was enough to hit
     # Kite's rate limit.  Ask only after a completed minute is due; on HTTP 429
     # the poller retries the same minute after a bounded cooldown.
@@ -328,6 +329,11 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                 # 15:26 MIS cut-off and could leave a journal row unresolved.
                 if position or not signals or bar["date"].time() >= MIS_EXIT_START: continue
                 signal=signals[0]
+                # Rebuild the opening range after a late login, without
+                # submitting entries that already triggered in our absence.
+                if bar["date"] + timedelta(minutes=1) < started:
+                    journal.event("ENTRY_SKIPPED", "signal_before_start", {"bar": bar["date"].isoformat()})
+                    continue
                 fallback = None
                 if live:
                     positions = kite.positions().get("net", [])
@@ -393,9 +399,9 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument("--user-id",type=int,required=True);p.add_argument("--live",action="store_true");p.add_argument("--poll-seconds",type=float,default=5);a=p.parse_args()
     from nifty_15m_env import load_nifty_environment;load_nifty_environment()
-    from trading.user_token import fetch_user_token
-    logging.basicConfig(level=logging.INFO);kite,user_id=fetch_user_token(log,a.user_id);kite.profile()
-    if user_id!=a.user_id: raise RuntimeError("Authenticated account does not match requested user")
+    from trading.user_token import connect_strategy_session
+    logging.basicConfig(level=logging.INFO)
+    kite,user_id=connect_strategy_session(log,a.user_id)
     signal.signal(signal.SIGINT,_interrupted)
     signal.signal(signal.SIGTERM,_interrupted)
     run(kite,user_id,live=a.live,poll_seconds=a.poll_seconds)

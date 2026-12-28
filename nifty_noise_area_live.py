@@ -26,6 +26,7 @@ from trading.reference_live_execution import fresh_price, contract_quantity, ass
 
 log = logging.getLogger(__name__)
 TAG = "NIFTYNOISEV1"
+START_CUTOFF = time(9, 40)
 _SL_MINIMUM_LIMIT = re.compile(r"increasing the limit price above Rs\.\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 ENTRY_COST_BUFFER = Decimal("1.10")
 
@@ -81,7 +82,7 @@ def allocated_quantity(contract, premium, limits, funds):
 
 
 def startup_allowed(now):
-    return now.weekday() < 5 and time(9, 15) <= now.time() < time(9, 40)
+    return now.weekday() < 5 and time(9, 15) <= now.time() < START_CUTOFF
 
 
 def load_history(factory, today):
@@ -500,19 +501,20 @@ def main():
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     from trading.database import get_db
-    from trading.user_token import fetch_user_token
+    from trading.user_token import connect_strategy_session
     from market.trading_calendar import is_nse_trading_day
     now = datetime.now(IST)
-    kite, user_id = fetch_user_token(log, user_id=args.user_id); kite.profile()
     with get_db() as db: trading_day = is_nse_trading_day(now.date(), db)
-    history, previous = load_history(get_db, now.date())
+    if not args.check and (not trading_day or not startup_allowed(now)):
+        print("No session started: schedule before 09:40 IST on an NSE trading day."); return
+    kite, user_id = connect_strategy_session(log, args.user_id, check=args.check,
+        deadline=datetime.combine(now.date(), START_CUTOFF, IST))
     if args.check:
+        history, previous = load_history(get_db, now.date())
         print({"strategy": KEY, "version": VERSION, "mode": "live" if args.live else "paper",
                "orders": "DISABLED", "history_sessions": min(map(len, history.values())),
                "previous_close": str(previous), "trading_day": trading_day})
         return
-    if not trading_day or not startup_allowed(now):
-        print("No session started: schedule before 09:40 IST on an NSE trading day."); return
     run_session(kite, user_id, get_db, live=args.live, poll_seconds=args.poll_seconds)
 
 

@@ -23,6 +23,7 @@ from trading.reference_live_execution import fresh_price, FINAL
 from market.database_candles import MinuteFeed
 
 log=logging.getLogger(__name__)
+START_CUTOFF=clock_time(9,45)
 
 
 def completed_minutes(records,now):
@@ -38,7 +39,7 @@ def completed_minutes(records,now):
 
 
 def startup_allowed(now):
-    return now.weekday()<5 and clock_time(9,15)<=now.time()<clock_time(9,45)
+    return now.weekday()<5 and clock_time(9,15)<=now.time()<START_CUTOFF
 
 
 def run_session(kite,user_id,*,live=False,state_dir='outputs/fixed-profit-runtime',poll_seconds=3,
@@ -99,7 +100,7 @@ def main():
         print('No session started: start on a trading day between 09:15 and 09:45 IST.');return
     from nifty_15m_env import load_nifty_environment
     load_nifty_environment()
-    from trading.user_token import fetch_user_token
+    from trading.user_token import connect_strategy_session
     from trading.database import get_db
     from market.trading_calendar import is_nse_trading_day
     from sqlalchemy import inspect
@@ -111,7 +112,9 @@ def main():
     if any(not columns[k]['nullable'] for k in ('initial_stop','current_stop','target')):
         raise RuntimeError('Apply nullable stop/target migrations before running')
     with get_db() as db:eligible=is_nse_trading_day(now.date(),db)
-    kite,user_id=fetch_user_token(log,user_id=args.user_id);kite.profile()
+    if not eligible and not args.check:print('No session: exchange calendar is closed.');return
+    kite,user_id=connect_strategy_session(log,args.user_id,check=args.check,
+                                          deadline=datetime.combine(now.date(),START_CUTOFF,IST))
     if args.check:
         instruments=kite.instruments('NFO')
         available=[i for i in instruments if i.get('name')=='NIFTY' and i.get('instrument_type') in {'CE','PE'} and i.get('expiry') and i['expiry']>=now.date()]
@@ -119,7 +122,6 @@ def main():
         if any(o.get('tag')==TAG for o in kite.orders()):raise RuntimeError('Unresolved strategy broker order')
         print(f'Broker authenticated; calendar_trading_day={eligible}; orders=DISABLED; config_hash={CONFIG_HASH}')
         print(dict(CONFIG));return
-    if not eligible:print('No session: exchange calendar is closed.');return
     from trading.fixed_profit_db_journal import DatabaseSessionJournal
     run_session(kite,user_id,live=args.live,state_dir=args.state_dir,journal_factory=DatabaseSessionJournal)
 

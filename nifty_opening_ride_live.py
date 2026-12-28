@@ -1,4 +1,4 @@
-"""Opening Ride. Paired V3/V5 paper mode, separate legacy explicit live path."""
+"""Opening Ride. V3/V5/V6-A paper mode, separate legacy explicit live path."""
 import argparse
 import logging
 import time as timer
@@ -166,6 +166,7 @@ class DelayedPaper:
     def __init__(self, day, side, *, wait=75, adaptive=False):
         self.engine = Ride(day)
         self.adaptive = adaptive
+        self.fixed_strike = None
         self.tighten = None
         self.side = side
         self.due = self.engine.opening.start + timedelta(seconds=wait)
@@ -208,7 +209,7 @@ class DelayedPaper:
                     continue
                 self.last = stamp
                 if not self.token:
-                    strike = int(price//50)*50 + (50 if price%50 > 25 else 0)
+                    strike = self.fixed_strike or (int(price//50)*50 + (50 if price%50 > 25 else 0))
                     match = next(((k,c) for k,c in contracts.items()
                                   if c["side"]==self.side and c["strike"]==strike),None)
                     if not match and ws is not None and pairs:
@@ -401,8 +402,8 @@ def legacy_run(kite, uid, factory, day, live, journal):
 
 
 class PairJournal(Journal):
-    key, version = KEY, "opening_ride_v3_v5"
-    parameters = dict(versions=["v3","v5"], wait=15, delay=75, v3_stop=10,
+    key, version = KEY, "opening_ride_v3_v5_v6a"
+    parameters = dict(versions=["v3","v5","v6a"], v6a_wait=30, wait=15, delay=75, v3_stop=10,
                       v5_stop=20, tighten_after=30, tight_stop=10, reentry=False, lots=1)
 
     def save_pair(self, data):
@@ -477,6 +478,85 @@ class PaperPair:
         return bool(self.result or (self.legs and all(not leg.deadline for leg in self.legs.values())))
 
 
+class PaperTrio(PaperPair):
+    """V6-A compares completed opposite-option closes at the second window's ATM."""
+    def __init__(self, day, levels):
+        super().__init__(day, levels)
+        self.closes = {}
+        self.v6 = None
+        self.cut = self.opening.start + timedelta(seconds=30)
+
+    def observe(self, ticks, now, contracts):
+        for t in ticks:
+            token, stamp = t.get("instrument_token"), t.get("exchange_timestamp")
+            if not stamp or (token != TOKEN and token not in contracts):
+                continue
+            stamp = stamp.astimezone(IST)
+            if not self.opening.start <= stamp < self.cut or not 0 <= (now-stamp).total_seconds() <= 2:
+                continue
+            p = Decimal(str(t.get("last_price") or 0))
+            if not p.is_finite() or p <= 0:
+                continue
+            key = (token, int(stamp >= self.cut-timedelta(seconds=15)))
+            if key not in self.closes or stamp >= self.closes[key][0]:
+                self.closes[key] = stamp,p
+
+    def confirm(self, contracts):
+        leg = self.v6
+        spot = self.closes.get((TOKEN,1))
+        if not spot or spot[0] < self.cut-timedelta(seconds=3):
+            return leg.fail("missing second spot close")
+        p = spot[1]
+        strike = int(p//50)*50 + (50 if p%50 > 25 else 0)
+        opposite = next((k for k,c in contracts.items() if c["side"] in ("CE","PE")
+                         and c["side"] != leg.side and c["strike"] == strike),None)
+        prices = []
+        for i in (0,1):
+            mark = self.closes.get((opposite,i))
+            if not mark or mark[0] < self.cut-timedelta(seconds=18-15*i):
+                return leg.fail("missing or stale opposite premium")
+            prices.append(mark[1])
+        leg.fixed_strike = strike
+        leg.data.update(strike=strike, opposite=contracts[opposite]["symbol"],
+                        first_close=str(prices[0]), second_close=str(prices[1]))
+        if prices[1] >= prices[0]:
+            leg.data.update(status="skipped",reason="opposite premium did not weaken")
+            leg.deadline = None
+
+    def update(self, ticks, now, contracts):
+        if self.v6 is None or self.v6.fixed_strike is None and self.v6.deadline:
+            self.observe(ticks,now,contracts)
+        super().update(ticks,now,contracts)
+        if self.legs and self.v6 is None:
+            self.v6 = DelayedPaper(self.day,self.legs["paper_v3"].side,wait=30,adaptive=True)
+            self.v6.data.update(version="opening_ride_v6a",decision="opposite premium")
+        if self.v6 and self.v6.deadline and now >= self.cut:
+            if self.v6.fixed_strike is None:
+                self.confirm(contracts)
+            self.v6.update(ticks,now,contracts)
+        self.expire(now)
+
+    def expire(self, now):
+        super().expire(now)
+        if self.v6 and self.v6.deadline and now > self.v6.deadline:
+            self.v6.fail("stream timeout")
+
+    def snapshot(self):
+        data = super().snapshot()
+        if self.result:
+            data = dict(data,paper_v6a=dict(data["paper_v5"],version="opening_ride_v6a"))
+        elif self.v6:
+            data["paper_v6a"] = dict(self.v6.data)
+        return data
+
+    def done(self):
+        return bool(super().done() and (self.result or (self.v6 and not self.v6.deadline)))
+
+    def retained(self):
+        legs = list(self.legs.values()) + ([self.v6] if self.v6 else [])
+        return frozenset(x.token for x in legs if x.token and x.deadline)
+
+
 def run(kite, uid, factory, day, live, journal):
     if live:
         return legacy_run(kite,uid,factory,day,True,journal)
@@ -486,7 +566,7 @@ def run(kite, uid, factory, day, live, journal):
     from threading import Event
     if journal.mode!="paper" or journal.version!=PairJournal.version:
         raise RuntimeError("Expected V3/V5 paper journal")
-    pair = PaperPair(day,previous_levels(factory,day))
+    pair = PaperTrio(day,previous_levels(factory,day))
     recorder = Recorder(kite.instruments("NFO"),day,factory)
     ticker = KiteTicker(kite.api_key,kite.access_token)
     inbox,overflow,complete = Queue(maxsize=512),Event(),Event()
@@ -526,10 +606,7 @@ def run(kite, uid, factory, day, live, journal):
                 pair.expire(datetime.now(IST))
             else:
                 pair.update(ticks,received,recorder.tokens)
-                # Both simulations use the same contract, even after one exits.
-                for leg in pair.legs.values():
-                    if leg.token:
-                        recorder.retain = leg.token
+                recorder.retain = pair.retained()
             data = pair.snapshot()
             if data and data!=saved:
                 for attempt in range(3):
@@ -552,7 +629,8 @@ def run(kite, uid, factory, day, live, journal):
 
 def main():
     from trading.database import get_db
-    from trading.user_token import fetch_user_token
+    from trading.user_token import connect_strategy_session
+    from trading.service_runtime import ServiceRuntimeMonitor
     from market.trading_calendar import is_nse_trading_day
     parser = argparse.ArgumentParser()
     parser.add_argument("--user-id", type=int, required=True)
@@ -570,18 +648,16 @@ def main():
         return
     journal = (RideJournal if args.live else PairJournal)(get_db, args.user_id, now.date(), args.live)
     try:
-        while True:
-            try:
-                kite, uid = fetch_user_token(logging.getLogger(KEY), user_id=args.user_id)
-                kite.profile()
-                break
-            except (Exception, SystemExit) as exc:
-                if datetime.now(IST).time() >= time(9, 14, 25):
-                    raise RuntimeError("Kite login unavailable before open") from exc
-                journal.heartbeat()
-                timer.sleep(10)
-        if int(uid) != args.user_id:
-            raise RuntimeError("Account mismatch")
+        logger = logging.getLogger(KEY)
+        monitor = ServiceRuntimeMonitor(KEY, logger)
+        monitor.user_id = args.user_id
+        def waiting():
+            journal.heartbeat()
+            # The regular token alerts start after this strategy's cutoff.
+            monitor.alert_if_kite_token_is_required("Opening Ride pre-open login")
+
+        kite, uid = connect_strategy_session(logger, args.user_id, on_wait=waiting,
+            deadline=datetime.combine(now.date(), time(9, 14, 25), IST))
         run(kite, uid, get_db, now.date(), args.live, journal)
     except BaseException as exc:
         journal.finish("failed", type(exc).__name__ + ": " + str(exc)[:300])
