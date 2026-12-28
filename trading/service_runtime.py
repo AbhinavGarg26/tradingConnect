@@ -396,12 +396,12 @@ class ServiceRuntimeMonitor:
             SELECT 1 FROM trading_holidays WHERE holiday_date = :holiday_date LIMIT 1
         """), {"holiday_date": date_value}).scalar() is not None
 
-    @classmethod
+    @staticmethod
     def _next_token_alert_label(next_at: datetime) -> str:
         from zoneinfo import ZoneInfo
 
         local_time = next_at.astimezone(ZoneInfo("Asia/Kolkata"))
-        return f"{local_time.strftime('%d %b, %I:%M %p IST')} (next market session)"
+        return local_time.strftime("%d %b, %I:%M %p IST")
 
     @staticmethod
     def _redact(value: str) -> str:

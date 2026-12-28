@@ -23,11 +23,13 @@ class SessionUnavailable(RuntimeError):
     """The account exists but has no current Kite login."""
 
 
-def fetch_user_token(logger, user_id: int | None = None):
-    """Preserve the one-shot command line contract for existing callers."""
+def fetch_user_token(logger, user_id: int | None = None, *, exit_on_missing=True):
+    """Let scheduled jobs handle missing login without terminating their worker."""
     try:
         return _load_user_token(logger, user_id)
     except SessionUnavailable as exc:
+        if not exit_on_missing:
+            raise
         logger.critical("%s", exc)
         sys.exit(1)
 

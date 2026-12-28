@@ -40,7 +40,7 @@ from trading.database import get_db
 from trading.alerts import Alerter
 from trading.service_runtime import ServiceRuntimeMonitor
 from trading.repositories import MarketConfigRepo
-from trading.user_token import fetch_user_token
+from trading.user_token import SessionUnavailable, fetch_user_token
 
 try:
     import talib
@@ -1380,9 +1380,11 @@ def refresh_shared_nifty_minutes():
         from trading.ema_feed import Calendar
         if not Calendar(get_db)(now.date()):return
         from market.shared_nifty_candles import sync_current_session
-        kite,_user_id=fetch_user_token(log)
+        kite,_user_id=fetch_user_token(log, exit_on_missing=False)
         result=sync_current_session(kite,now,factory=get_db)
         if not result['complete']:log.warning('Shared NIFTY candle update incomplete; persistent cooldown applies')
+    except SessionUnavailable:
+        runtime_monitor.degraded("NIFTY minutes waiting for Kite login")
     except Exception as exc:
         log.warning('Shared NIFTY candle update failed (%s)',type(exc).__name__)
 
@@ -1394,12 +1396,14 @@ def refresh_nifty_option_minutes():
         return
     try:
         from market.option_snapshots import run
-        kite, _user_id = fetch_user_token(log)
+        kite, _user_id = fetch_user_token(log, exit_on_missing=False)
         master_key = ("NFO", now.date())
         if master_key not in _instrument_master_cache:
             _instrument_master_cache[master_key] = kite.instruments("NFO")
         with get_db() as db:
             run(kite, db, now, _instrument_master_cache[master_key])
+    except SessionUnavailable:
+        runtime_monitor.degraded("NIFTY options waiting for Kite login")
     except Exception:
         log.exception("NIFTY option snapshot/minute capture failed")
 

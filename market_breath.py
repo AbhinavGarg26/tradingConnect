@@ -14,7 +14,7 @@ from database.live_market_state import (
     sync_instrument_live_state,
 )
 from market.candle_complete import CandleCompletionScheduler
-from market.market import is_market_open
+from market.market import IST, is_market_open
 from market.trading_calendar import is_nse_trading_day
 from market.market_exit import MarketExitExecutor
 from market.entry_price_tracker import CurrentEntryPriceTracker
@@ -28,7 +28,7 @@ from market.groww_position_risk import GrowwPositionRiskMonitor
 
 load_dotenv()
 
-from trading.user_token import fetch_user_token
+from trading.user_token import SessionUnavailable, connect_strategy_session, fetch_user_token
 from trading.database import get_db
 from trading.service_runtime import ServiceRuntimeMonitor
 
@@ -131,8 +131,24 @@ def _monitor_groww_positions(
             logger.exception("Groww risk-monitor worker failed: %s", exc)
         stop_event.wait(0.5)
 
+def _connect_position_manager(monitor):
+    # Position monitoring remains necessary after the strategy entry windows.
+    # Keep the same account and process while waiting for today's login.
+    from trading.repositories import UserRepo
+    with get_db() as db:
+        user = UserRepo.get_active(db)
+        if user is None:
+            raise RuntimeError("No account resolved for position monitoring")
+        monitor.user_id = user.id
+    close = datetime.now(IST).replace(hour=15, minute=40, second=0, microsecond=0)
+    return connect_strategy_session(
+        logger, monitor.user_id, deadline=close,
+        on_wait=lambda: monitor.degraded("Position manager waiting for Kite login"),
+    )
+
+
 if __name__ == "__main__":
-    if not is_nse_trading_day(datetime.now().date()):
+    if not is_nse_trading_day(datetime.now(IST).date()):
         logger.info("NSE holiday or weekend; position manager will not start")
         runtime_monitor.stop("NSE holiday or weekend; next scheduled start")
         raise SystemExit(0)
@@ -145,7 +161,10 @@ if __name__ == "__main__":
 
     runtime_monitor.start("Starting position manager")
     try:
-        kite, user_id = fetch_user_token(logger)
+        kite, user_id = _connect_position_manager(runtime_monitor)
+    except SessionUnavailable:
+        runtime_monitor.stop("Market closed without a valid Kite login")
+        raise SystemExit(0)
     except BaseException as exc:
         runtime_monitor.exception(exc, "Creating Kite session")
         runtime_monitor.stop("Unable to create Kite session")
