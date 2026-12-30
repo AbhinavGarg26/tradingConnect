@@ -54,6 +54,18 @@ def test_duplicate_candle_rejected():
         strategy.on_bar(bar)
 
 
+def test_external_stop_still_requires_fresh_break_and_respects_entry_limit():
+    strategy = Nifty15mBreakout(max_trades_per_day=2)
+    strategy.on_bar(make_bar(1, 101, 99, 100))
+    assert strategy.on_bar(make_bar(2, 110, 100, 105)).action == "BUY_CE"
+    strategy.clear_position()
+    assert strategy.on_bar(make_bar(3, 108, 103, 106)).action == "HOLD"
+    assert strategy.on_bar(make_bar(4, 109, 104, 109)).action == "HOLD"
+    assert strategy.on_bar(make_bar(5, 113, 106, 112)).action == "BUY_CE"
+    strategy.clear_position()
+    assert strategy.on_bar(make_bar(6, 116, 110, 115)).reason == "trade_limit"
+
+
 def test_next_week_expiry_and_one_atm_contract():
     contracts = [
         {"name": "NIFTY", "instrument_type": side, "expiry": expiry,

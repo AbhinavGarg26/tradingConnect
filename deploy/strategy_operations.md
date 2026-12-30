@@ -3,6 +3,51 @@
 
 # Strategy operations: PE1-V1 and Fixed Profit · Filtered
 
+## Premium protection for live options
+
+The shared broker stop applies to NIFTY 15m Breakout, 30m PE1, Opening Ride,
+Noise Area, One Direction Profit Lock, Groww ORB and the three live EMA profiles.
+Deploy the runners, shared modules and guardian together. Fixed Profit and paper
+executions keep their own exit policies. This policy does not change position sizing.
+
+The preflight uses the estimated premium. After a full buy fill the runner
+recalculates protection using its actual average price and the exchange lot
+size. The planned rupee loss is the smallest of the following amounts.
+
+- 18% of the total filled premium
+- ₹3,000 per lot, capped at ₹7,000 per trade
+- The saved strategy risk per trade
+- The strategy daily loss limit less today's net realized loss, with no extra
+  allowance for realized profits
+
+For a long option, subtract this amount divided by quantity from the fill
+price and round up to the exchange tick. The intraday guardian checks MIS trades.
+The [EMA runner](ema_strategy_activation_steps.md) owns NRML orders and checks
+the executable bid independently of signal candles. A tighter trailing stop or
+an earlier strategy exit still applies.
+
+For example, a ₹100 fill for 65 units implies a ₹1,170 planned loss and an
+₹82 trigger if all other limits permit. The separate broker buffer determines
+the lowest price of the triggered limit order. An 18% buffer gives ₹67.25 at a
+₹0.05 tick. The trigger is not a guaranteed fill. A gap or partial execution
+can increase realized loss. The 18% premium threshold is defined in
+`trading/strategy_risk.py` independently of the dashboard buffer.
+
+### After a protective exit
+
+Require confirmed closure and a fresh qualifying signal. Preserve strategy
+entry counts, cutoffs, direction rules, loss locks, allocation and guardian
+checks. Never retry an uncertain order as an entry.
+
+| Runner | Next opportunity |
+|---|---|
+| NIFTY 15m | A new breakout beyond the previous bar and prior entry bar, within the daily count |
+| Noise Area | A later qualifying half-hour decision |
+| One Direction | A newly completed qualifying 15-minute candle, subject to the session gates |
+| Groww ORB | A different, unused eligible setup |
+| EMA daily and 15m | A fresh qualifying crossover after a confirmed exit |
+| Opening Ride and 30m PE1 | Single-entry rules remain in force |
+
 ## What changed
 
 `nifty_30m_reference_live.py --preset pe1-v1` retains the frozen first-PE rules,

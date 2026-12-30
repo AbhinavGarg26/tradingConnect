@@ -1,16 +1,15 @@
 """Risk-controlled reference execution. This module does not activate services."""
 import time
-from decimal import Decimal
 
 from trading.reference_live_execution import ReferenceExecutor, UncertainOrder, confirm_market_order, fresh_price, FINAL
 from trading.reference_live_records import KEY
-from trading.strategy_risk import check_new_entry, stop_limit_prices
+from trading.strategy_risk import check_new_entry
+from trading.entry_protection import protective_prices
 from trading.trade_execution_lock import trade_execution_lock
 
 
 def place_reference_stop(kite, contract, quantity, premium, limits, journal):
-    trigger, limit = stop_limit_prices(premium,limits.risk_per_trade,quantity,
-                                      Decimal(str(contract['tick_size'])),limits.stop_limit_buffer_pct)
+    trigger, limit = protective_prices(contract, premium, quantity, limits)
     order_id=kite.place_order(variety=kite.VARIETY_REGULAR,exchange='NFO',
         tradingsymbol=contract['tradingsymbol'],transaction_type=kite.TRANSACTION_TYPE_SELL,
         quantity=quantity,product=kite.PRODUCT_MIS,order_type=kite.ORDER_TYPE_SL,
@@ -36,8 +35,7 @@ class ProtectedReferenceExecutor(ReferenceExecutor):
     def _before_entry(self, contract, premium, quantity):
         # Reads live_enabled, allocation, daily loss and <=20s guardian heartbeat.
         self.limits=check_new_entry(self.journal.user_id,KEY,self.now_fn().date(),premium,quantity)
-        stop_limit_prices(premium,self.limits.risk_per_trade,quantity,
-                          Decimal(str(contract['tick_size'])),self.limits.stop_limit_buffer_pct)
+        protective_prices(contract, premium, quantity, self.limits)
 
     def _after_live_fill(self, contract, premium, quantity):
         try:

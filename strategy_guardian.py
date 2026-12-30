@@ -20,7 +20,7 @@ load_nifty_environment()
 from market.kite_orders import place_protected_market_order
 from trading.database import get_db
 from trading.strategy_records import StrategyEvent, StrategyTrade
-from trading.strategy_risk import StrategyGuardianStatus, StrategyRiskSetting
+from trading.strategy_risk import EMA_KEYS, StrategyGuardianStatus, StrategyRiskSetting, option_risk
 
 
 log = logging.getLogger(__name__)
@@ -141,7 +141,7 @@ def cancel_protection(kite, trade):
 
 
 def emergency_exit(kite, trade, reason, quote=None, *, recover_pending=False):
-    if getattr(trade, 'strategy_key', None) in {'nifty_30m_reference', 'one_direction_profit_lock', 'groww_orb', 'nifty_noise_area', 'nifty_15m_breakout'}:
+    if getattr(trade, 'strategy_key', None) in {'nifty_30m_reference', 'one_direction_profit_lock', 'groww_orb', 'nifty_noise_area', 'nifty_opening_ride', 'nifty_15m_breakout'}:
         from trading.trade_execution_lock import trade_execution_lock
         with trade_execution_lock(trade.id) as acquired:
             if not acquired:
@@ -210,6 +210,23 @@ def _emergency_exit_owned(kite, trade, reason, quote=None, *, recover_pending=Fa
 
 def recover_pending_trade(kite, trade):
     """Recover only broker-confirmed fills; never infer a missing order ID."""
+    if (trade.status == "entry_pending" and trade.entry_order_id
+            and getattr(trade, "strategy_key", None) in {"nifty_noise_area", "nifty_opening_ride"}):
+        from trading.trade_execution_lock import trade_execution_lock
+        with trade_execution_lock(trade.id) as acquired:
+            if not acquired:
+                return
+            with get_db() as db:
+                current = db.get(StrategyTrade, trade.id)
+                if (current.status != "entry_pending" or current.mode != "live"
+                        or current.entry_order_id != trade.entry_order_id):
+                    return
+                db.expunge(current)
+            return _recover_pending(kite, current, entry_owned=True)
+    return _recover_pending(kite, trade)
+
+
+def _recover_pending(kite, trade, *, entry_owned=False):
     now = datetime.now(timezone.utc)
     if trade.status == "entry_pending":
         if not trade.entry_order_id:
@@ -230,7 +247,8 @@ def recover_pending_trade(kite, trade):
             with get_db() as db:
                 recovered = db.get(StrategyTrade, trade.id)
                 db.expunge(recovered)
-            emergency_exit(kite, recovered, "entry_recovered_without_protection")
+            exit_fn = _emergency_exit_owned if entry_owned else emergency_exit
+            exit_fn(kite, recovered, "entry_recovered_without_protection")
         elif order["status"] in {"REJECTED", "CANCELLED"}:
             # A zero-fill margin refusal can be converted to a paper position
             # by the runner. A stale guardian snapshot must not overwrite it.
@@ -272,7 +290,9 @@ def monitor_cycle(kite, user_id):
             StrategyTrade.mode == "live",
             StrategyTrade.status.in_(["open", "entry_pending", "exit_pending", "reconcile"]),
         )))
-        setting_by_key = {s.strategy_key: s for s in settings}
+        # EMA owns its NRML stop and checkpoint under the EMA process lock.
+        # This guardian's emergency orders are strictly intraday MIS.
+        setting_by_key = {s.strategy_key: s for s in settings if s.strategy_key not in EMA_KEYS}
         monitored = [t for t in trades if t.strategy_key in setting_by_key]
         snapshots = [(t.id, t.strategy_key, t.option_symbol)
                      for t in monitored if t.status == "open"]
@@ -332,7 +352,9 @@ def monitor_cycle(kite, user_id):
                     StrategyTrade.trading_date == trade.trading_date,
                     StrategyTrade.status == "closed",
                 )) or 0)
-            if pnl <= -setting.risk_per_trade:
+            loss_cap = option_risk(trade.entry_premium, trade.quantity,
+                                   getattr(trade, "lot_count", 1), setting.risk_per_trade)
+            if pnl <= -loss_cap:
                 emergency_exit(kite, trade, "hard_risk_per_trade", bid)
             elif daily + pnl <= -setting.max_daily_loss:
                 emergency_exit(kite, trade, "hard_daily_loss", bid)

@@ -23,6 +23,9 @@ if [[ "$project_dir" == "/home/deployer/apps/tradingConnect" \
     "$project_dir/nifty_30m_reference_live.py" \
     "$project_dir/fixed_profit_filtered_live.py" \
     "$project_dir/ema_strategy_runner.py" \
+    "$project_dir/trading/ema_broker.py" "$project_dir/trading/ema_worker.py" \
+    "$project_dir/trading/ema_execution.py" "$project_dir/trading/ema_protection.py" \
+    "$project_dir/trading/entry_protection.py" \
     "$project_dir/strategy_guardian.py" "$project_dir/trading/strategy_risk.py" \
     "$project_dir/trading/strategy_records.py" "$project_dir/kite_market_fetcher.py" \
     "$project_dir/market_breath.py" "$project_dir/strategy_day_end.py" \

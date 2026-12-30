@@ -172,11 +172,8 @@ def confirmed_order(kite, contract, transaction, quantity, *, on_placed=None):
 
 def place_broker_stop(kite, contract, quantity, premium, limits, recorder):
     """Protect a confirmed long option lot with a broker-held sell SL limit."""
-    from trading.strategy_risk import stop_limit_prices
-    trigger, limit = stop_limit_prices(
-        premium, limits.risk_per_trade, quantity,
-        Decimal(str(contract["tick_size"])), limits.stop_limit_buffer_pct,
-    )
+    from trading.entry_protection import protective_prices
+    trigger, limit = protective_prices(contract, premium, quantity, limits)
     order_id = kite.place_order(
         variety=kite.VARIETY_REGULAR, exchange="NFO",
         tradingsymbol=contract["tradingsymbol"],
@@ -228,6 +225,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
     from trading.reference_live_execution import fresh_price
     instruments = None
     strategy = Nifty15mBreakout(max_risk_points=max_risk_points)
+    last_stop = None
     last_time = None
     initialized = False
     rejected_entries = 0
@@ -261,12 +259,17 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
             from trading.database import get_db
             from trading.strategy_records import StrategyTrade
             with get_db() as db:
-                broker_trade_status = db.get(StrategyTrade, recorder.trade_id).status
-            if broker_trade_status != "open":
-                raise RuntimeError(
-                    f"Strategy trade became {broker_trade_status} outside the signal runner; "
-                    "stop and reconcile before another entry"
-                )
+                trade = db.get(StrategyTrade, recorder.trade_id)
+                broker_trade_status = trade.status
+                if broker_trade_status not in {"open", "exit_pending"}:
+                    from trading.strategy_risk import confirmed_stop_time
+                    last_stop = confirmed_stop_time(trade)
+                    strategy.clear_position()
+                    recorder.trade_id = contract = position_date = None
+            if broker_trade_status == "exit_pending":
+                recorder.heartbeat()
+                time.sleep(poll_seconds)
+                continue
         if now.weekday() >= 5 or now.time() < clock_time(9, 30) or now.time() > clock_time(15, 30):
             time.sleep(poll_seconds)
             continue
@@ -305,6 +308,9 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
             bar_time = bar.time
             if last_time and bar_time <= last_time:
                 continue
+            if last_stop and bar_time + timedelta(minutes=15) <= last_stop:
+                strategy.previous, last_time = bar, bar_time
+                continue
             if now - (bar_time + timedelta(minutes=15)) > timedelta(minutes=2):
                 raise RuntimeError("Missed candle close by over 2 minutes; restart and reconcile")
             state_before_bar = copy.copy(strategy)
@@ -333,7 +339,8 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                 if quantity < 1:
                     raise RuntimeError("Selected option has an invalid lot size")
                 if live:
-                    from trading.strategy_risk import RiskBlocked, check_new_entry, stop_limit_prices
+                    from trading.strategy_risk import RiskBlocked, check_new_entry
+                    from trading.entry_protection import protective_prices
                     from trading.strategy_records import STRATEGY_KEY
                     try:
                         quote = kite.quote([f"NFO:{contract['tradingsymbol']}"])[
@@ -349,9 +356,7 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                         limits = check_new_entry(user_id, STRATEGY_KEY, today,
                                                  premium_estimate, quantity)
                         if limits.stop_mode == "broker_stop_limit":
-                            stop_limit_prices(premium_estimate, limits.risk_per_trade,
-                                              quantity, Decimal(str(contract["tick_size"])),
-                                              limits.stop_limit_buffer_pct)
+                            protective_prices(contract, premium_estimate, quantity, limits)
                     except (RiskBlocked, KeyError, IndexError, TypeError, ValueError) as exc:
                         strategy = state_before_bar
                         strategy.previous = bar
@@ -451,14 +456,20 @@ def _run_session(kite, *, recorder, live=False, poll_seconds=5, max_risk_points=
                         with get_db() as db:
                             trade = db.get(StrategyTrade, recorder.trade_id)
                             db.expunge(trade)
+                        if trade.status == "closed":
+                            from trading.strategy_risk import confirmed_stop_time
+                            last_stop = confirmed_stop_time(trade)
+                            recorder.trade_id = contract = position_date = None
+                            continue
                         if trade.status != "open":
                             raise RuntimeError("Guardian changed trade state; refusing duplicate exit")
                         completed_stop = cancel_protection(kite, trade)
                         if completed_stop is not None:
                             finish_exit(trade.id, trade.protection_order_id,
                                         completed_stop["average_price"], "broker_stop")
-                            raise RuntimeError("Broker stop filled before strategy exit; "
-                                               "runner stopped to avoid duplicate order")
+                            last_stop = datetime.now(IST)
+                            recorder.trade_id = contract = position_date = None
+                            continue
                     recorder.exit_intent(decision)
                     if not paper_position:
                         ensure_strategy_lot_available(kite, contract, int(contract["lot_size"]))

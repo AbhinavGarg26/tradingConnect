@@ -78,6 +78,13 @@ class KiteBroker(Quotes):
 
     def check_entry(self,c,quantity,now,settings):
         price=self.premium(c,quantity,True,now,settings)
+        if self.store.protected is True:
+            from trading.ema_protection import limits_for
+            from trading.entry_protection import protective_prices, RiskBlocked
+            try:
+                protective_prices(c, price, quantity, limits_for(self.store, now))
+            except RiskBlocked as exc:
+                raise EntryBlocked(str(exc)) from exc
         if self._positions(c) or self._pending(c):raise ReconciliationRequired('Selected contract is already occupied or has pending orders')
         margin=self.kite.margins('equity')
         available=margin['available']
@@ -98,14 +105,18 @@ class KiteBroker(Quotes):
         if (len(positions)!=1 or positions[0].get('product')!='NRML'
             or int(positions[0].get('quantity') or 0)!=quantity or self._pending(c)):
             raise ReconciliationRequired('Owned NRML lot differs from broker or another order is pending')
-        self.premium(c,quantity,False,now,settings)
+        if self.store.protected is not True:
+            self.premium(c,quantity,False,now,settings)
 
     def verify_owned(self,position):
         if not position:return
         net=self.kite.positions()['net']
         positions=self._positions({'tradingsymbol':position['symbol']},net)
         if not positions:
-            exit_fill = confirmed_quick_exit(position, net, self.kite.orders())
+            orders = [o for o in self.kite.orders() if not (
+                position.get('protection_order_id') and str(o.get('order_id')) == position['protection_order_id']
+                and o.get('status') in {'CANCELLED','REJECTED'} and o.get('filled_quantity') == 0)]
+            exit_fill = confirmed_quick_exit(position, net, orders)
             if exit_fill:
                 return exit_fill
         if len(positions)!=1 or positions[0].get('product')!='NRML' or int(positions[0]['quantity'])!=position['quantity']:

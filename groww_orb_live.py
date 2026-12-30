@@ -80,6 +80,7 @@ class Journal:
     def __init__(self, user_id, today, live):
         from trading.database import get_db
         self.user_id, self.today, self.live, self.trade_id = user_id, today, live, None
+        self.trade_number = 0
         now = datetime.now(timezone.utc)
         with get_db() as db:
             existing = db.query(StrategyTrade).filter(StrategyTrade.user_id == user_id,
@@ -102,10 +103,11 @@ class Journal:
             occurred_at=datetime.now(timezone.utc),action=action,reason=reason,details=details or {}))
     def begin(self, signal, contract, quantity, spot, *, paper=False):
         from trading.database import get_db
+        self.trade_number += 1
         with get_db() as db:
             trade=StrategyTrade(strategy_run_id=self.run_id,user_id=self.user_id,strategy_key=KEY,
                 strategy_version=VERSION,mode="live" if self.live and not paper else "paper",trading_date=self.today,
-                trade_number=1,status="entry_pending" if self.live else "open",side=signal["side"],
+                trade_number=self.trade_number,status="entry_pending" if self.live else "open",side=signal["side"],
                 option_symbol=contract["tradingsymbol"],option_expiry=contract["expiry"],option_strike=contract["strike"],
                 lot_count=1,quantity=quantity,entry_signal_time=signal["signal_time"],entry_reason=signal["setup"],
                 entry_index=spot,initial_stop=Decimal(str(signal["stop"])),current_stop=Decimal(str(signal["stop"])))
@@ -289,6 +291,7 @@ def _interrupted(signum, frame):
 
 def run(kite,user_id,*,live=False,poll_seconds=5):
     started=datetime.now(IST)
+    last_stop = None
     today=started.date(); journal=Journal(user_id,today,live); engine=GrowwOrbIntraday(); last=None; position=None
     # A historical-candle request on every five-second loop was enough to hit
     # Kite's rate limit.  Ask only after a completed minute is due; on HTTP 429
@@ -306,6 +309,17 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
             if now.weekday()>=5 or now.time()<clock_time(9,16): time.sleep(poll_seconds);continue
             if not candle_poller.due(now):
                 journal.heartbeat();time.sleep(poll_seconds);continue
+            if position and not position["paper"]:
+                from trading.database import get_db
+                from trading.strategy_risk import confirmed_stop_time
+                with get_db() as db:
+                    trade = db.get(StrategyTrade, journal.trade_id)
+                    pending = trade.status == "exit_pending"
+                    if not pending and trade.status != "open":
+                        last_stop = confirmed_stop_time(trade)
+                        position = journal.trade_id = None
+                if pending:
+                    journal.heartbeat();time.sleep(poll_seconds);continue
             try:
                 rows=completed_minute_rows(kite,nse["instrument_token"],today,after=last,now=now)
             except Exception as exc:
@@ -328,6 +342,7 @@ def run(kite,user_id,*,live=False,poll_seconds=5):
                 # has begun; the old 15:29 exit attempted after the broker's
                 # 15:26 MIS cut-off and could leave a journal row unresolved.
                 if position or not signals or bar["date"].time() >= MIS_EXIT_START: continue
+                if last_stop and bar["date"] + timedelta(minutes=1) <= last_stop: continue
                 signal=signals[0]
                 # Rebuild the opening range after a late login, without
                 # submitting entries that already triggered in our absence.

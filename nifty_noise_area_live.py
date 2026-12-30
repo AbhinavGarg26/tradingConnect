@@ -8,6 +8,7 @@ import logging
 import re
 import time as sleeping
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 
@@ -17,6 +18,7 @@ from nifty_15m_env import load_nifty_environment
 load_nifty_environment()
 
 from market.database_candles import MinuteFeed, _local
+from trading.entry_protection import exchange_lots
 from trading.funds_fallback import (ConfirmedInsufficientFunds, placement_refusal, rejected_funds,
                                     record_fallback, verify_flat)
 from market.kite_orders import place_protected_market_order
@@ -207,7 +209,8 @@ class Journal:
                 strategy_key=self.key, strategy_version=self.version, mode="paper" if paper else self.mode,
                 trading_date=self.today, trade_number=len(existing) + 1,
                 status="entry_pending", side=signal.action[-2:], option_symbol=contract["tradingsymbol"],
-                option_expiry=contract["expiry"], option_strike=contract["strike"], lot_count=1,
+                option_expiry=contract["expiry"], option_strike=contract["strike"],
+                lot_count=exchange_lots(contract, quantity),
                 quantity=quantity, entry_signal_time=signal.time, entry_reason=signal.reason,
                 entry_index=signal.index_price, reference_high=signal.upper,
                 reference_low=signal.lower, initial_stop=None, current_stop=None, target=None)
@@ -283,6 +286,7 @@ class Executor:
     def __init__(self, kite, instruments, journal, user_id, live):
         self.kite, self.instruments, self.journal = kite, instruments, journal
         self.user_id, self.live, self.position = user_id, live, None
+        self.last_stop = None
 
     def enter(self, signal, engine):
         # The signal is generated from the completed shared NIFTY minute candle.
@@ -325,7 +329,7 @@ class Executor:
             limits = check_new_entry(self.user_id, self.key, datetime.now(IST).date(), premium, quantity)
         else:
             quantity = lot_size
-        if self.live and not fallback and self.key == KEY:
+        if self.live and not fallback:
             from trading.entry_protection import protective_prices
             from trading.strategy_risk import RiskBlocked
             try:
@@ -334,9 +338,10 @@ class Executor:
                 self.journal.event("ENTRY_SKIPPED", reason="invalid_protective_stop",
                                    symbol=contract["tradingsymbol"], premium=premium,
                                    quantity=quantity, message=str(exc))
-                log.warning("Noise Area skipped before BUY: %s", exc)
+                log.warning("%s skipped before BUY: %s", self.key, exc)
                 engine.reject()
                 return False
+        if self.live and not fallback and self.key == KEY:
             # Recheck after quote, funds and risk checks, before reserving a buy.
             try:
                 assert_no_contract_orders(self.kite, contract)
@@ -355,6 +360,18 @@ class Executor:
             self.journal.reserve_entry(signal, contract, quantity, paper=True)
         else:
             self.journal.reserve_entry(signal, contract, quantity)
+        # The guardian must not mistake a broker fill awaiting journal
+        # confirmation for a crashed runner. A lost DB session releases the lock.
+        from trading.trade_execution_lock import trade_execution_lock
+        lock = (trade_execution_lock(self.journal.trade_id)
+                if self.live and not fallback
+                else nullcontext(True))
+        with lock as acquired:
+            if not acquired:
+                raise UncertainOrder("Guardian owns entry recovery")
+            return self._enter_owned(engine, contract, quantity, premium, limits, fallback, spot)
+
+    def _enter_owned(self, engine, contract, quantity, premium, limits, fallback, spot):
         order_id = None
         if self.live and not fallback:
             try:
@@ -372,14 +389,10 @@ class Executor:
                          "protection": None, "paper": not self.live or bool(fallback)}
         engine.confirm_entry()
         if not self.position["paper"]:
-            from trading.strategy_risk import stop_limit_prices
+            from trading.entry_protection import protective_prices
             protection = None
             try:
-                if self.key == KEY:
-                    trigger, limit = protective_prices(contract, premium, quantity, limits)
-                else:
-                    trigger, limit = stop_limit_prices(premium, limits.risk_per_trade, quantity,
-                                                       Decimal(str(contract["tick_size"])), limits.stop_limit_buffer_pct)
+                trigger, limit = protective_prices(contract, premium, quantity, limits)
                 def submit_stop(price):
                     return self.kite.place_order(variety=self.kite.VARIETY_REGULAR, exchange="NFO",
                         tradingsymbol=contract["tradingsymbol"], transaction_type=self.kite.TRANSACTION_TYPE_SELL,
@@ -425,6 +438,25 @@ class Executor:
                 raise RuntimeError("Protection failed after buy; emergency market exit confirmed") from exc
         return True
 
+    def synchronize(self, engine):
+        """Drop local ownership only after the guardian recorded a full exit."""
+        if not self.live or not self.position or self.position["paper"]:
+            return False
+        from trading.strategy_records import StrategyTrade
+        from trading.strategy_risk import confirmed_stop_time
+        with self.journal.factory() as db:
+            trade = db.get(StrategyTrade, self.journal.trade_id)
+            if trade.status == "open":
+                return False
+            if trade.status == "exit_pending":
+                return True
+            self.last_stop = confirmed_stop_time(trade)
+        self.position = self.journal.trade_id = None
+        engine.position = engine.pending = None
+        if self.single_lot:  # Opening Ride has exactly one opening decision.
+            engine.done = "broker_stop"
+        return False
+
     def exit(self, signal, engine):
         if not self.live or (self.position and self.position["paper"]) or not isinstance(self.journal, Journal):
             return self._exit_owned(signal, engine)
@@ -434,7 +466,10 @@ class Executor:
             if not acquired:
                 raise UncertainOrder("Guardian owns exit; verify completion")
             with self.journal.factory() as db:
-                if db.get(StrategyTrade, self.journal.trade_id).status == "closed":
+                trade = db.get(StrategyTrade, self.journal.trade_id)
+                if trade.status == "closed":
+                    from trading.strategy_risk import confirmed_stop_time
+                    self.last_stop = confirmed_stop_time(trade)
                     self.position = None
                     self.journal.trade_id = None
                     engine.confirm_exit()
@@ -472,6 +507,8 @@ def run_session(kite, user_id, factory, *, live=False, poll_seconds=3, now_fn=No
         while True:
             now = now_fn()
             if now.date() != today: raise RuntimeError("Session changed with runner active")
+            if executor.synchronize(engine):
+                journal.heartbeat(); sleep_fn(poll_seconds); continue
             for row in feed.read(now, after=last):
                 stamp = row["date"]; last = stamp
                 if engine.session_open is None:
@@ -479,6 +516,9 @@ def run_session(kite, user_id, factory, *, live=False, poll_seconds=3, now_fn=No
                     engine.start_session(stamp, row["open"])
                 signal = engine.on_minute(stamp, row["close"])
                 if signal and signal.action.startswith("BUY_"):
+                    if executor.last_stop and signal.time <= executor.last_stop:
+                        engine.reject()
+                        continue
                     if executor.enter(signal, engine) is False:
                         journal.finish("completed", "Entry rejected before submission; no position was opened")
                         return

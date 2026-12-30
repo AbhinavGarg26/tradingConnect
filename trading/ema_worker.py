@@ -12,18 +12,21 @@ class Worker:
     def fresh(self,snapshot,now):
         return snapshot['eligible_after']<=now<=snapshot['deadline']
 
-    def step(self,snapshot,now):
+    def step(self,snapshot,now,*,monitored=False):
         state=self.store.state()
         if not state:
             seed=snapshot['time']-timedelta(microseconds=1) if self.fresh(snapshot,now) else snapshot['time']
             self.store.initialize(seed)
-        self.executor.recover(now)
+        if not monitored:
+            self.executor.recover(now)
+            self.executor.monitor(now)
         if self.store.state()['status'] in {'halted','reconcile'}:
             raise ReconciliationRequired('Checkpoint requires manual reconciliation before resuming')
         position=self.store.position()
-        manual_exit = None if position and position.get("fallback") else self.executor.broker.verify_owned(position)
+        manual_exit = (None if self.executor.protection or (position and position.get("fallback"))
+                       else self.executor.broker.verify_owned(position))
         if manual_exit:
-            self.store.record_manual_exit(position, manual_exit, now)
+            self.store.record_external_exit(position, manual_exit, now)
             raise ManualExitConfirmed('Broker confirmed manual exit, ending EMA run')
         if position and position['expiry']<now.date():
             raise ReconciliationRequired('Recorded option expired; manual settlement reconciliation required')

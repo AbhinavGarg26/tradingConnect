@@ -31,10 +31,14 @@ def process_lock(engine,user_id,key,mode):
 
 
 def finish_daily_run(strategy,store,now):
-    """Daily signal work is one-shot; never complete with unresolved execution."""
+    """Keep monitoring a live daily lot for the entire trading session."""
     if strategy!='daily_calls':return False
     if store.state()['pending_signal'] or store.recoverable():
         raise RuntimeError('Daily execution requires reconciliation before completion')
+    if store.mode == 'live' and store.state().get('position_trade_id'):
+        position = store.position()
+        if position and not position['fallback']:
+            return False
     store.heartbeat(now,'completed')
     return True
 
@@ -44,13 +48,13 @@ def main():
     p.add_argument('--strategy',choices=('daily_calls','bearish_puts','bullish_calls'),required=True)
     p.add_argument('--user-id',type=int,required=True)
     p.add_argument('--mode',choices=('paper','live'),default='paper')
-    p.add_argument('--acknowledge-premium-risk',action='store_true',help='Required only for user-selected live mode: no fixed protective stop; premium may be lost')
+    p.add_argument('--acknowledge-premium-risk',action='store_true',help='Required for live mode. Stops can gap or fail to fill and DAY protection expires each session.')
     p.add_argument('--check',action='store_true')
     p.add_argument('--poll-seconds',type=int,default=20)
     p.add_argument('--skip-incomplete-days',action='store_true')
     args=p.parse_args()
     if args.mode=='live' and not args.check and not args.acknowledge_premium_risk:
-        p.error('Live mode requires explicit --acknowledge-premium-risk; no fixed stop is implemented')
+        p.error('Live mode requires explicit --acknowledge-premium-risk')
     if args.poll_seconds<5:p.error('Poll interval must be at least five seconds')
     logging.basicConfig(level=logging.INFO,format='%(asctime)s %(levelname)s %(message)s')
     from nifty_15m_env import load_nifty_environment
@@ -76,6 +80,9 @@ def main():
     if 'applied_at' not in {c['name'] for c in inspector.get_columns('strategy_order_intents')}:
         raise RuntimeError('Apply the confirmed-fill application-marker migration')
     columns={c['name']:c for c in inspector.get_columns('strategy_trades')}
+    if args.mode == 'live' and (not inspector.has_table('strategy_risk_settings')
+            or not {'protection_order_id','protection_trigger','protection_limit'} <= columns.keys()):
+        raise RuntimeError('EMA live mode requires strategy risk and protection migrations')
     if any(not columns[k]['nullable'] for k in ('initial_stop','current_stop','target')):
         raise RuntimeError('Nullable stop/target migrations are required')
     kite,user_id=connect_strategy_session(log,args.user_id,check=args.check)
@@ -90,8 +97,10 @@ def main():
                 actual_option_quotes=True)
     if side=='PE':config['frozen_baseline_sha256']=hashlib.sha256(BASELINE.read_bytes()).hexdigest()
     store=Store(get_db,user_id,key,version,args.mode,config)
-    feed=Feed(kite,get_db,args.strategy,calendar,now,skip_incomplete_days=args.skip_incomplete_days,read_only=args.check)
+    def make_feed(at):
+        return Feed(kite,get_db,args.strategy,calendar,at,skip_incomplete_days=args.skip_incomplete_days,read_only=args.check)
     if args.check:
+        feed=make_feed(now)
         state=store.state();latest=feed.snapshots(datetime.now(IST))[-1]
         result=dict(read_only=True,live_activation_performed=False,runner_integration='implemented',
                     strategy=key,version=version,mode=args.mode,checkpoint=state,
@@ -99,15 +108,17 @@ def main():
                     indicator_cache_key=feed.cache.key,indicator_samples=feed.cache.data['state']['count'])
         print(json.dumps(result,indent=2,default=str));return
     with process_lock(engine,user_id,key,args.mode):
+        store_day = now.date()
         store.start(datetime.now(IST))
         broker=KiteBroker(kite,store) if args.mode=='live' else PaperBroker(kite,store)
         executor=Executor(store,broker,[i for i in kite.instruments('NFO') if i.get('name')=='NIFTY'],calendar)
         worker=Worker(executor,side)
+        feed=None
         rate_limit=RateLimitCooldown()
         try:
             while True:
                 now=datetime.now(IST)
-                if now.date()!=feed.day or now.time()>=time(15,30):
+                if now.date()!=store_day or now.time()>=time(15,30):
                     store.heartbeat(now,'completed');return
                 if now.time()<time(9,15):
                     store.heartbeat(now);retry_clock.sleep(args.poll_seconds);continue
@@ -115,12 +126,16 @@ def main():
                     # Do not submit or reconcile orders while broker state may
                     # be stale.  Keep the service alive and retry later.
                     store.heartbeat(now);retry_clock.sleep(args.poll_seconds);continue
-                state=store.state()
                 try:
+                    executor.recover(now)
+                    executor.monitor(now)
+                    if feed is None:
+                        feed=make_feed(now)
+                    state=store.state()
                     snapshots=feed.snapshots(now,state['last_processed_candle'] if state else None)
                     for index,snapshot in enumerate(snapshots):
                         snapshot['is_latest']=index==len(snapshots)-1
-                        worker.step(snapshot,datetime.now(IST))
+                        worker.step(snapshot,datetime.now(IST),monitored=True)
                 except Exception as exc:
                     if not is_rate_limit(exc): raise
                     delay=rate_limit.rate_limited(now)

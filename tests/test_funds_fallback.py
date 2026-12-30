@@ -1,4 +1,5 @@
 """Broker-free execution tests, including restart and position ownership."""
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from decimal import Decimal as D
 from types import SimpleNamespace
@@ -176,7 +177,8 @@ class FundsFallbackTests(TestCase):
                                  upper=D(24020), lower=D(23980))
         with patch('trading.strategy_risk.check_new_entry', return_value=LIMITS), patch.object(
                 noise, 'available_entry_funds', return_value=D(funds)), patch.object(
-                noise, 'fresh_price', return_value=D(100)):
+                noise, 'fresh_price', return_value=D(100)), patch(
+                'trading.trade_execution_lock.trade_execution_lock', return_value=nullcontext(True)):
             self.assertTrue(executor.enter(signal, engine))
             self.assertTrue(executor.position['paper'])
             executor.exit(signal, engine)

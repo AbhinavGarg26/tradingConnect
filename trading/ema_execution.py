@@ -6,6 +6,7 @@ from sqlalchemy import select,func
 from trading.funds_fallback import REASON, ConfirmedInsufficientFunds, rejected_funds, verify_flat
 from trading.strategy_order_intents import IntentJournal,StrategyExecutionState,StrategyOrderIntent,event_key
 from trading.strategy_records import StrategyRun,StrategyTrade,StrategyEvent
+from trading.strategy_risk import EMA_KEYS, LOSS_PER_LOT, MAX_TRADE_LOSS, PREMIUM_LOSS_FRACTION
 from strategies.nifty_daily_ema_monthly import Settings,quote_fill,sessions_to_expiry
 
 FINAL={'COMPLETE','REJECTED','CANCELLED'}
@@ -37,6 +38,7 @@ class Store:
     def __init__(self,factory,user_id,key,version,mode,configuration):
         self.factory,self.user_id,self.key,self.version,self.mode,self.configuration=factory,user_id,key,version,mode,configuration
         self.journal=IntentJournal(factory)
+        self.protected = mode == 'live' and key in EMA_KEYS
         self.run_id=None
 
     def state(self):
@@ -50,8 +52,12 @@ class Store:
             for r in prior:
                 r.status='stopped';r.ended_at=now;r.error_message='Recovered after prior process stopped'
             db.flush()
+            config = dict(self.configuration)
+            if self.protected:
+                config.update(protection="NRML_DAY_SL", premium_loss_pct=float(PREMIUM_LOSS_FRACTION*100),
+                              risk_per_lot=int(LOSS_PER_LOT), max_trade_loss=int(MAX_TRADE_LOSS))
             r=StrategyRun(user_id=self.user_id,strategy_key=self.key,strategy_version=self.version,mode=self.mode,
-                status='running',started_at=now,heartbeat_at=now,configuration=self.configuration)
+                status='running',started_at=now,heartbeat_at=now,configuration=config)
             db.add(r);db.flush();self.run_id=r.id
 
     def heartbeat(self,now,status=None,message=None):
@@ -102,7 +108,9 @@ class Store:
                 raise ReconciliationRequired('Checkpoint position ownership/status mismatch')
             return dict(id=t.id,fallback=fallback,symbol=t.option_symbol,expiry=t.option_expiry,side=t.side,quantity=t.quantity,
                         strike=str(t.option_strike),entry_premium=str(t.entry_premium),
-                        trading_date=t.trading_date,entry_order_id=t.entry_order_id)
+                        trading_date=t.trading_date,entry_order_id=t.entry_order_id,
+                        protection_order_id=t.protection_order_id, trigger=t.protection_trigger,
+                        lot_count=t.lot_count)
 
     def paper_fill(self, pending, contract, quantity, premium, now, *, refusal=None):
         """Keep live intents unfilled. Commit the simulated trade and checkpoint together."""
@@ -173,20 +181,36 @@ class Store:
                     quantity=quantity, premium=str(premium), fill_source='quote_simulation',
                     rejected_order_id=refusal.order_id if refusal else None)))
 
-    def record_manual_exit(self, position, fill, now):
+    def record_external_exit(self, position, fill, now, *, broker_stop=False):
+        """Atomically settle an external full fill and retire any unsent exit."""
+        reason = 'broker_stop' if broker_stop else 'manual_exit'
         with self.factory() as db:
             state = db.scalar(select(StrategyExecutionState).where(
                 StrategyExecutionState.user_id == self.user_id, StrategyExecutionState.strategy_key == self.key,
                 StrategyExecutionState.mode == self.mode).with_for_update())
             trade = db.get(StrategyTrade, position['id'], with_for_update=True)
-            if (self.mode != 'live' or not state or state.status != 'position_open' or state.pending_signal
+            if (self.mode != 'live' or not state or state.status != 'position_open'
                     or not trade or state.position_trade_id != trade.id or trade.status != 'open'
                     or (trade.user_id, trade.strategy_key, trade.mode) != (self.user_id, self.key, self.mode)
                     or trade.option_symbol != position['symbol'] or trade.quantity != position['quantity']
                     or trade.entry_order_id != position['entry_order_id'] or trade.exit_order_id
-                    or trade.protection_order_id or trade.trading_date != fill['time'].date()
+                    or (broker_stop and trade.protection_order_id != fill['order_id'])
+                    or (not broker_stop and trade.trading_date != fill['time'].date())
                     or fill['time'] > now):
-                raise ReconciliationRequired('Manual exit conflicts with checkpoint or trade')
+                raise ReconciliationRequired('Broker exit conflicts with checkpoint or trade')
+            if state.pending_signal:
+                pending = state.pending_signal
+                if not broker_stop or pending['action'] not in {'exit', 'roll_exit'}:
+                    raise ReconciliationRequired('Unexpected pending signal on broker exit')
+                key = event_key(self.user_id, self.key, self.mode,
+                                datetime.fromisoformat(pending['time']), pending['action'])
+                intent = db.scalar(select(StrategyOrderIntent).where(
+                    StrategyOrderIntent.idempotency_key == key).with_for_update())
+                if intent:
+                    if intent.status != 'reserved' or intent.broker_order_id:
+                        raise ReconciliationRequired('Exit may already have reached the broker')
+                    intent.status, intent.updated_at = 'cancelled', now
+                state.pending_signal = {}
             claimed = db.scalar(select(StrategyTrade.id).where(
                 StrategyTrade.user_id == self.user_id, StrategyTrade.mode == 'live',
                 StrategyTrade.exit_order_id == fill['order_id']).limit(1))
@@ -195,16 +219,19 @@ class Store:
             trade.exit_order_id = fill['order_id']
             trade.exit_premium = fill['premium']
             trade.exit_signal_time = trade.exit_confirmed_at = fill['time']
-            trade.exit_reason = 'manual_exit'
+            trade.exit_reason = reason
             trade.gross_option_pnl = (trade.exit_premium - trade.entry_premium) * trade.quantity
             trade.status = 'closed'
             trade.updated_at = now
             state.position_trade_id = None
+            if broker_stop:
+                state.last_processed_candle = max(aware(state.last_processed_candle),
+                                                  fill['time'].astimezone(timezone.utc))
             state.status = 'idle'
             state.checkpoint_revision += 1
             state.updated_at = now
             db.add(StrategyEvent(strategy_run_id=self.run_id, strategy_trade_id=trade.id,
-                occurred_at=fill['time'], action='EXIT_' + trade.side, reason='manual_exit',
+                occurred_at=fill['time'], action='EXIT_' + trade.side, reason=reason,
                 details=dict(broker_order_id=trade.exit_order_id, premium=str(trade.exit_premium),
                              quantity=trade.quantity, mode=self.mode)))
 
@@ -247,7 +274,7 @@ class Store:
             if (intent.user_id,intent.strategy_key,intent.mode)!=(self.user_id,self.key,self.mode):
                 raise ReconciliationRequired('Intent ownership mismatch')
             c=intent.contract
-            index=Decimal(c['signal_index'])
+            index=Decimal(c['signal_index']) if c.get('signal_index') is not None else None
             if intent.action in {'entry','roll_entry'}:
                 if state.position_trade_id:
                     raise ReconciliationRequired('Entry fill found while strategy already owns a position')
@@ -268,9 +295,12 @@ class Store:
                     raise ReconciliationRequired('Exit cannot claim a missing/manual/closed position')
                 t.exit_order_id=intent.broker_order_id;t.exit_premium=intent.average_price
                 t.exit_signal_time=intent.signal_time;t.exit_confirmed_at=now;t.exit_index=index
-                t.exit_reason='monthly_roll' if intent.action=='roll_exit' else 'ema_reversal'
+                t.exit_reason=c.get('risk_exit') or ('monthly_roll' if intent.action=='roll_exit' else 'ema_reversal')
                 t.gross_option_pnl=(t.exit_premium-t.entry_premium)*t.quantity
-                t.index_points=(index-t.entry_index)*(1 if t.side=='CE' else -1)
+                if index is not None:
+                    t.index_points=(index-t.entry_index)*(1 if t.side=='CE' else -1)
+                if c.get('risk_exit'):
+                    state.last_processed_candle=max(aware(state.last_processed_candle),now.astimezone(timezone.utc))
                 t.status='closed';t.updated_at=now
                 state.position_trade_id=None
                 follow=state.pending_signal.get('followup') if intent.action=='roll_exit' else None
@@ -300,6 +330,36 @@ class Executor:
     def __init__(self,store,broker,instruments,trading_day):
         self.store,self.broker,self.instruments,self.trading_day=store,broker,instruments,trading_day
         self.settings=Settings(Decimal('30000'),2)
+        self.protection = None
+        if store.protected:
+            from trading.ema_protection import EmaProtection
+            self.protection = EmaProtection(store, broker, instruments)
+
+    def monitor(self, now):
+        """Run independently of signal candles, including while waiting on the feed."""
+        if not self.protection:
+            return
+        state = self.store.state()
+        if not state or state['status'] in {'halted','reconcile'}:
+            return
+        position = self.store.position()
+        if not position or position['fallback']:
+            return
+        if position['expiry'] < now.date():
+            raise ReconciliationRequired('Expired EMA position requires settlement review')
+        if state['pending_signal']:
+            self.execute_pending(now)
+            return
+        reason = self.protection.sync(position, now)
+        if reason:
+            pending = dict(action='exit', time=now.isoformat(), side=position['side'], risk_exit=reason)
+            self.store.checkpoint(aware(state['last_processed_candle']), pending)
+            self.execute_pending(now)
+
+    def apply_confirmed(self, key, now):
+        self.store.apply_fill(key, now)
+        if self.protection:
+            self.monitor(now)
 
     def recover(self,now):
         for key in self.store.recoverable(): self.reconcile(key,now)
@@ -307,7 +367,7 @@ class Executor:
     def reconcile(self,key,now):
         intent=self.store.intent(key)
         if intent['status']=='filled':
-            self.store.apply_fill(key,now);return
+            self.apply_confirmed(key,now);return
         if intent['broker_order_id']:
             order=self.broker.order(intent['broker_order_id'])
             if not order:raise ReconciliationRequired('Broker no longer has pending order history; reconcile manually')
@@ -319,7 +379,7 @@ class Executor:
         filled=int(order.get('filled_quantity') or 0)
         if order['status']=='COMPLETE' and filled==intent['quantity']:
             self.store.journal.confirmed_fill(key,filled_quantity=filled,average_price=order['average_price'])
-            self.store.apply_fill(key,now)
+            self.apply_confirmed(key,now)
         elif order['status'] in {'REJECTED','CANCELLED'} and order.get('filled_quantity') == 0:
             refusal = rejected_funds(order)
             if refusal and self.store.mode == 'live' and intent['action'] in {'entry','roll_entry'}:
@@ -381,7 +441,7 @@ class Executor:
         action=pending['action']
         key=event_key(self.store.user_id,self.store.key,self.store.mode,signal_time,action)
         intent=self.store.intent(key)
-        if intent and intent['status']=='filled':self.store.apply_fill(key,now);return
+        if intent and intent['status']=='filled':self.apply_confirmed(key,now);return
         if intent and intent['status'] in {'submitting','submitted','uncertain'}:self.reconcile(key,now);return
         if intent and intent['status'] in {'rejected','cancelled'}:
             self.store.cancel_reserved(pending,now,'terminal_intent');return
@@ -417,9 +477,14 @@ class Executor:
                 if not position:raise ReconciliationRequired('Exit signal without owned position')
                 if position['expiry']<now.date():raise ReconciliationRequired('Owned contract expired; reconcile settlement')
                 contract=dict(tradingsymbol=position['symbol'],expiry=str(position['expiry']),strike=position['strike'],
-                    side=position['side'],exchange='NFO',product='NRML',trade_id=position['id'],signal_index=str(self.broker.spot(now)))
+                    side=position['side'],exchange='NFO',product='NRML',trade_id=position['id'])
+                if pending.get('risk_exit'):
+                    contract['risk_exit'] = pending['risk_exit']
+                else:
+                    contract['signal_index'] = str(self.broker.spot(now))
                 quantity=position['quantity']
-                self.broker.check_exit(contract,quantity,now,self.settings)
+                if not self.protection:
+                    self.broker.check_exit(contract,quantity,now,self.settings)
             self.store.journal.reserve(user_id=self.store.user_id,strategy_key=self.store.key,strategy_version=self.store.version,
                 mode=self.store.mode,signal_time=signal_time,action=action,contract=contract,quantity=quantity)
             intent=self.store.intent(key)
@@ -435,7 +500,21 @@ class Executor:
                 self.store.cancel_reserved(pending,now,str(exc))
                 self.store.event('ENTRY_BLOCKED','pre_submission_guard',{'message':str(exc)},now)
                 return
-        else:self.broker.check_exit(intent['contract'],intent['quantity'],now,self.settings)
+        else:
+            if self.protection:
+                position = self.store.position()
+                if (not position or position['id'] != intent['contract']['trade_id']
+                        or position['symbol'] != intent['contract']['tradingsymbol']
+                        or position['quantity'] != intent['quantity']):
+                    raise ReconciliationRequired("EMA exit reservation no longer matches owned lot")
+                # Validate liquidity before cancelling protection. Recheck
+                # outstanding orders and ownership again after cancellation.
+                if not intent['contract'].get('risk_exit'):
+                    self.broker.premium(intent['contract'], intent['quantity'], False, now, self.settings)
+                self.protection.sync(position, now, exiting=True)
+                if not self.store.position():
+                    return  # The stop filled during cancellation.
+            self.broker.check_exit(intent['contract'],intent['quantity'],now,self.settings)
         from trading.ema_broker import PaperBroker
         if isinstance(self.broker, PaperBroker):
             if self.store.mode != "paper":

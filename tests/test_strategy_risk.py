@@ -52,7 +52,7 @@ def test_broker_stop_is_sell_stop_limit_not_slm(monkeypatch):
 
     recorded = []
     recorder = SimpleNamespace(protection_submitted=lambda *args: recorded.append(args))
-    contract = {"tradingsymbol": "NIFTYTESTCE", "tick_size": 0.05}
+    contract = {"tradingsymbol": "NIFTYTESTCE", "tick_size": 0.05, "lot_size": 65}
     limits = SimpleNamespace(risk_per_trade=Decimal("1000"),
                              stop_limit_buffer_pct=Decimal("3"))
     assert place_broker_stop(FakeKite(), contract, 65, Decimal("100"), limits, recorder) == "protect-123"
@@ -90,15 +90,23 @@ def test_guardian_does_not_send_duplicate_exit_when_trade_reserved(monkeypatch):
         NeverUseKite(), SimpleNamespace(id=7), "hard_risk_per_trade") is None
 
 
-def test_disabled_strategy_still_monitors_and_exits_open_trade(monkeypatch):
+@pytest.mark.parametrize("premium,lots,ceiling,bid,expected", [
+    ("100", 1, "500", "90", True),
+    ("100", 1, "7000", "82.05", False),
+    ("100", 1, "7000", "82", True),
+    ("400", 1, "7000", "350", True),
+    ("400", 2, "7000", "370", False),
+    ("400", 3, "7000", "360", True),
+])
+def test_disabled_strategy_still_monitors_and_exits_open_trade(monkeypatch, premium, lots, ceiling, bid, expected):
     setting = SimpleNamespace(user_id=42, strategy_key="nifty_15m_breakout",
                               live_enabled=False, stop_mode="broker_stop_limit",
-                              risk_per_trade=Decimal("500"), max_daily_loss=Decimal("4500"),
+                              risk_per_trade=Decimal(ceiling), max_daily_loss=Decimal("7000"),
                               adverse_action="emergency_exit")
     trade = SimpleNamespace(id=7, user_id=42, strategy_key=setting.strategy_key,
-                            status="open", option_symbol="NIFTYTESTPE", quantity=65,
-                            entry_premium=Decimal("100"), protection_order_id="sl-7",
-                            protection_trigger=Decimal("92"), trading_date=datetime.now().date())
+                            status="open", option_symbol="NIFTYTESTPE", quantity=65*lots, lot_count=lots,
+                            entry_premium=Decimal(premium), protection_order_id="sl-7",
+                            protection_trigger=Decimal("70.50"), trading_date=datetime.now().date())
 
     class FakeDb:
         def __enter__(self):
@@ -126,11 +134,11 @@ def test_disabled_strategy_still_monitors_and_exits_open_trade(monkeypatch):
 
     class FakeKite:
         def quote(self, _symbols):
-            return {"NFO:NIFTYTESTPE": {"depth": {"buy": [{"price": 90}]},
+            return {"NFO:NIFTYTESTPE": {"depth": {"buy": [{"price": bid}]},
                                          "timestamp": datetime.now(timezone.utc)}}
 
     strategy_guardian.monitor_cycle(FakeKite(), 42)
-    assert exits == [("hard_risk_per_trade", Decimal("90"))]
+    assert exits == ([("hard_risk_per_trade", Decimal(bid))] if expected else [])
 
 
 def test_guardian_keeps_confirmed_stop_during_quote_outage(monkeypatch):

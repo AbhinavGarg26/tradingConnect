@@ -339,6 +339,11 @@ def legacy_run(kite, uid, factory, day, live, journal):
             if not beat or now-beat >= timedelta(seconds=10):
                 journal.heartbeat()
                 beat = now
+            if executor.synchronize(engine):
+                timer.sleep(0.5)
+                continue
+            if engine.done:
+                break
             if not engine.position and now > engine.opening.decision+timedelta(seconds=3):
                 raise RuntimeError("Missing fresh opening data")
             if engine.position and now-last > timedelta(seconds=6):

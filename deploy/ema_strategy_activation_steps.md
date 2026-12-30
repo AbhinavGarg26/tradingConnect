@@ -1,10 +1,11 @@
 > Page-based controls are now available after [one-time server setup](strategy_control_setup.md).
 > The manual commands below remain available to the server operator.
 
-# Deploying the two EMA option runners
+# Deploying the three EMA option runners
 
 The shared `ema_strategy_runner.py` implements daily EMA20/50 monthly calls
-(`daily_calls`) and frozen 15-minute EMA9/21 monthly puts (`bearish_puts`).
+(`daily_calls`) and 15-minute EMA9/21 monthly puts and calls
+(`bearish_puts` and `bullish_calls`).
 They are separate from Nifty 15m Breakout v3. Service templates default to paper.
 No deployment, migration, timer activation or broker order was performed while
 preparing these changes.
@@ -61,9 +62,38 @@ with `sudo systemctl start NAME.service`.
 
 First inspect your broker's positions and orders, reconcile any unresolved state,
 and review paper results. Historical index tests do not establish option returns.
-Each strategy can hold one lot with at most ₹30,000 premium per entry; both can
-be open concurrently. There is no fixed stop or target; the whole premium can
-be lost, and subsequent rollovers can incur further losses.
+Each strategy can hold one lot with at most ₹30,000 premium per entry. The
+profiles can hold different contracts concurrently. Each live profile has
+its own risk budget. Paper positions and cash-shortfall simulations never
+submit protective orders.
+
+### Live premium protection
+
+- After a confirmed full buy, including a roll entry, the runner computes
+  the trigger using the actual fill. It uses the tighter of 18% of premium,
+  ₹3,000 for one exchange lot and remaining daily risk. The default daily
+  budget is ₹7,000 per strategy. Lower saved rupee limits take precedence.
+  Realized losses are counted by the IST exit date, including carried positions.
+- The runner submits a broker-held NRML DAY sell SL order. The execution
+  buffer defaults to 18% below the trigger and is independent of the premium
+  threshold. A ₹100 fill for 65 units gives an ₹82 trigger and a ₹67.25
+  limit at a ₹0.05 tick when no tighter constraint applies.
+- The EMA process owns stop reconciliation under its account and strategy
+  lock. The MIS guardian does not sell NRML positions. The daily runner stays
+  active while a live lot is open. A fresh bid at or below the trigger, a
+  triggered unfilled stop or a confirmed rejection initiates a protected
+  exit. Cancellation and position checks precede any replacement sell.
+- DAY orders expire each session. The next active session rechecks the
+  broker position and installs a new stop or attempts an exit on a gap
+  through the stop. No order protects the overnight gap. Timely startup
+  and broker login are essential. A fill at the trigger is never guaranteed.
+- A broker stop fill requires a matching trade and session tag, full
+  quantity, and a confirmed flat position. The journal and execution
+  checkpoint close together. Re-entry requires a new crossover. Missing,
+  partial or ambiguous orders require reconciliation before further sales.
+  Verify the order book and journal after a failed run before restarting.
+
+### Live service override
 
 For real orders, you must change each service explicitly. For calls, run
 `sudo systemctl edit nifty-daily-ema-calls.service` and save:

@@ -54,7 +54,7 @@ def test_cash_refusal_sends_contract_and_amounts_to_alert():
     kite.positions.return_value = {'net': []}
     kite.orders.return_value = []
     kite.margins.return_value = {'net': 1000, 'available': {'cash': 1000, 'live_balance': 1000}}
-    store = SimpleNamespace(user_id=123, key='bullish_calls')
+    store = SimpleNamespace(user_id=123, key='bullish_calls', protected=False)
     broker = KiteBroker(kite, store)
     broker.premium = Mock(return_value=Decimal('100'))
     contract = {'tradingsymbol': 'NIFTYTESTCE', 'side': 'CE'}

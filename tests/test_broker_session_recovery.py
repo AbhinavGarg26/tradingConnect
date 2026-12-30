@@ -21,28 +21,26 @@ from strategies.one_direction_profit_lock import OneDirectionProfitLock
 from tests.test_entry_price_tracker import fill
 from tests.test_market_exit import FakeKite, POSITION
 from trading.kite_reads import coordinate_reads
-from trading.strategy_risk import RiskBlocked, stop_limit_prices
+from trading.strategy_risk import RiskBlocked
 
 
 LIMITS = SimpleNamespace(risk_per_trade=D(4000), stop_limit_buffer_pct=D(18),
                          amount_allocated=D(30000))
 
 
-def test_initial_stop_uses_percentage_only_if_invalid():
-    gate = OneDirectionProfitLock()
-    tick = D("0.05")
-    assert execution.initial_stop_prices(D("42.85"), 65, tick, LIMITS, gate) == (D("38.60"), D("31.70"))
-    assert execution.initial_stop_prices(D(100), 65, tick, LIMITS, gate) == (
-        stop_limit_prices(D(100), D(4000), 65, tick, D(18)))
+def test_initial_stop_applies_even_when_premium_is_below_rupee_budget():
+    contract = dict(tick_size=.05, lot_size=65)
+    assert execution.protective_prices(contract, D("42.85"), 65, LIMITS) == (D("35.15"), D("28.85"))
+    assert execution.protective_prices(contract, D(100), 65, LIMITS) == (D("82"), D("67.25"))
     with pytest.raises(RiskBlocked):
-        execution.initial_stop_prices(tick, 65, tick, LIMITS, gate)
+        execution.protective_prices(contract, D(".05"), 65, LIMITS)
 
 
 def test_blocked_bid_skips_reservation_then_protects_next_fill(monkeypatch):
     kite, journal = Mock(), Mock()
     executor = execution.ProfitLockExecutor(kite, [], journal, 1, live=True, now_fn=datetime.now)
     contract = dict(tradingsymbol="PE", lot_size=65, tick_size=.05)
-    book = dict(bid=D(37), ask=D("42.85"))
+    book = dict(bid=D(35), ask=D("42.85"))
     for name, value in dict(fresh_price=25000, current_atm_option=contract,
                             assert_no_contract_orders=None, contract_quantity=0, option_book=book,
                             check_new_entry=LIMITS, confirm_market_order=("buy", D(43)),
@@ -54,15 +52,17 @@ def test_blocked_bid_skips_reservation_then_protects_next_fill(monkeypatch):
     journal.reserve_entry.assert_not_called()
     execution.confirm_market_order.assert_not_called()
     book["bid"] = D("42.70")
-    assert executor.enter("PE", Mock(), gate).stop == D("38.70")
-    execution.place_profit_stop.assert_called_once_with(kite, contract, 65, D("38.70"), D("31.75"), journal)
+    assert executor.enter("PE", Mock(), gate).stop == D("35.30")
+    execution.place_profit_stop.assert_called_once_with(kite, contract, 65, D("35.30"), D("28.95"), journal)
 
 
 def test_guardian_stop_counts_realized_pnl_once():
     gate, journal = Mock(), Mock()
     executor = execution.ProfitLockExecutor(Mock(), [], journal, 1, live=True, now_fn=datetime.now)
     executor.position = Mock()
-    journal.trade_snapshot.return_value = SimpleNamespace(status="closed", gross_option_pnl=D("-260"))
+    journal.trade_snapshot.return_value = SimpleNamespace(
+        status="closed", gross_option_pnl=D("-260"), exit_confirmed_at=datetime(2026,12,30,5,0),
+        exit_reason="broker_stop", exit_order_id="sl-1")
     assert executor.synchronize(gate)
     assert not executor.synchronize(gate)
     gate.record_closed_trade.assert_called_once_with(D("-260"))

@@ -74,6 +74,10 @@ class Nifty15mBreakout:
         self.entry_count = 0
         self.last_entry_bar: Optional[Bar] = None
 
+    def clear_position(self):
+        """Preserve the daily count and prior breakout needed for a fresh entry."""
+        self.position = self.stop = self.target = self.entry_price = None
+
     def on_bar(self, bar: Bar) -> Decision:
         if self.previous and bar.time <= self.previous.time:
             raise ValueError("Bars must be unique and chronological")
@@ -134,7 +138,7 @@ class Nifty15mBreakout:
             self.entry_count += 1
             self.last_entry_bar = bar
         elif action.startswith("EXIT"):
-            self.position = self.stop = self.target = self.entry_price = None
+            self.clear_position()
         self.previous = bar
         return Decision(
             action, bar.time, bar.close, stop, target, reason,

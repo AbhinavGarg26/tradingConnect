@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 import logging
 import time
-from datetime import datetime, time as clock_time, timezone
+from datetime import datetime, time as clock_time, timedelta, timezone
 from decimal import Decimal
 
 import pandas as pd
@@ -153,6 +153,10 @@ def run(kite, user_id: int, *, poll_seconds=5, check=False, live=False,
             else:
                 journal.save_state(gate.state(), {"peak": str(position.peak)})
             next_idle_beat = time.monotonic() + 30
+            sleep_fn(poll_seconds); continue
+        # TrendSnapshot uses the opening time of the 15-minute candle.
+        # Never reuse a signal that had already closed when the stop filled.
+        if live and gate.last_exit_at and snapshot.observed_at + timedelta(minutes=15) <= gate.last_exit_at:
             sleep_fn(poll_seconds); continue
         if last_candle == snapshot.observed_at:
             sleep_fn(poll_seconds); continue

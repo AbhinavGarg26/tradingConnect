@@ -20,8 +20,9 @@ On complete session-aligned 15-minute Nifty candles, EMA9/EMA21 use alpha
 Bearish entry: previous EMA9 >= EMA21 and current EMA9 < EMA21. Exit: the inverse
 cross. Observe at candle close; the backtest fills at next candle open. Stay in
 cash after exit, with no retrospective entry merely because EMAs are bearish.
-Hold overnight. Do not add a stop, target, same-day square-off or new filter to
-this frozen signal version. Any such change needs a separately tested version.
+The frozen index signal holds overnight without a stop, target or same-day
+square-off. Live option execution also uses [premium and rupee protection](ema_strategy_activation_steps.md#live-premium-protection).
+The historical signal baseline excludes these broker exits.
 
 The preparation CLI is READ ONLY with respect to the account and strategy
 journal. It writes only a local readiness artifact, never submits orders, never

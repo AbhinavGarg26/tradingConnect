@@ -92,7 +92,7 @@ def replay(day, orb, fallback, slip, reserve=False):
             buy = quote+slip
             try:
                 for p in (quote,buy):
-                    trigger,limit = protective_prices({'tick_size':tick},p,qty,limits)
+                    trigger,limit = protective_prices({'tick_size':tick, 'lot_size':65},p,qty,limits)
                 kind = 'normal'
             except RiskBlocked:
                 # Only admit fully paid long options whose entire debit plus

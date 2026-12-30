@@ -6,7 +6,7 @@ each order and the independent guardian must keep its heartbeat current.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 
@@ -19,6 +19,43 @@ from trading.strategy_records import StrategyTrade
 
 class RiskBlocked(RuntimeError):
     """New entries must stop without placing an order."""
+
+
+# The premium loss threshold and the distance from trigger to broker limit
+# are independent. Changing the latter must never loosen the former.
+PREMIUM_LOSS_FRACTION = Decimal("0.18")
+LOSS_PER_LOT = Decimal("3000")
+MAX_TRADE_LOSS = Decimal("7000")
+EMA_KEYS = frozenset({"nifty_daily_ema_monthly", "nifty_bullish_15m_9_21", "nifty_bearish_15m_9_21"})
+STOP_EXITS = frozenset({"broker_stop", "hard_risk_per_trade", "hard_daily_loss",
+                        "stop_limit_not_filled"})
+
+
+def confirmed_stop_time(trade) -> datetime:
+    """Only a settled protective exit permits the next setup. DB times are UTC."""
+    if (trade.status != "closed" or trade.exit_reason not in STOP_EXITS
+            or not trade.exit_order_id or trade.exit_confirmed_at is None
+            or trade.gross_option_pnl is None):
+        raise RiskBlocked("Missing confirmed protective exit; reconcile before re-entry")
+    stamp = trade.exit_confirmed_at
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=timezone.utc)
+
+
+def option_risk(premium: Decimal, quantity: int, lots: int, configured: Decimal) -> Decimal:
+    """Maximum planned loss on the whole long-option position, in rupees."""
+    if (not premium.is_finite() or premium <= 0 or not configured.is_finite()
+            or configured <= 0 or not isinstance(lots, int) or lots < 1
+            or not isinstance(quantity, int) or quantity <= 0 or quantity % lots):
+        raise RiskBlocked("Invalid premium, risk or lot count")
+    return min(premium * quantity * PREMIUM_LOSS_FRACTION,
+               LOSS_PER_LOT * lots, MAX_TRADE_LOSS, configured)
+
+
+def remaining_limits(limits: Limits, realized: Decimal) -> Limits:
+    remaining = limits.max_daily_loss + min(realized, Decimal(0))
+    if remaining <= 0:
+        raise RiskBlocked("Daily strategy loss limit reached")
+    return replace(limits, risk_per_trade=min(limits.risk_per_trade, remaining))
 
 
 class StrategyRiskSetting(Base):
@@ -119,22 +156,13 @@ def check_new_entry(user_id: int, strategy_key: str, today: date,
             StrategyTrade.user_id == user_id,
             StrategyTrade.strategy_key == strategy_key,
             StrategyTrade.mode == "live",
-            StrategyTrade.status.in_(["entry_pending", "exit_pending", "reconcile"]),
+            StrategyTrade.status.in_(["entry_pending", "open", "exit_pending", "reconcile"]),
         ))
         if unresolved:
             raise RiskBlocked("Unresolved strategy order or position; new entry blocked")
-        open_cost = Decimal(db.scalar(select(func.coalesce(func.sum(
-            StrategyTrade.entry_premium * StrategyTrade.quantity), 0)).where(
-                StrategyTrade.user_id == user_id,
-                StrategyTrade.strategy_key == strategy_key,
-                StrategyTrade.mode == "live",
-                StrategyTrade.status == "open",
-        )) or 0)
-    if open_cost + estimated_premium * quantity * Decimal("1.10") > limits.amount_allocated:
-        raise RiskBlocked("Estimated one-lot premium exceeds allocated capital")
-    if realized_today(user_id, strategy_key, today) <= -limits.max_daily_loss:
-        raise RiskBlocked("Daily strategy loss limit reached")
-    return limits
+    if estimated_premium * quantity * Decimal("1.10") > limits.amount_allocated:
+        raise RiskBlocked("Estimated premium exceeds allocated capital")
+    return remaining_limits(limits, realized_today(user_id, strategy_key, today))
 
 
 def stop_limit_prices(entry_premium: Decimal, risk_rupees: Decimal, quantity: int,
